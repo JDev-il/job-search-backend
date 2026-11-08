@@ -18,7 +18,7 @@ import { GmailProcessingService } from './gmail-processing.service';
  * per-mailbox guard as live pushes. It stores no state of its own: the cursor
  * is the only memory, and the pass moves it.
  *
- * Proposals only, never edits to the table: this is mail that arrived without
+ * Suggested actions only, never edits to the table: this is mail that arrived without
  * its push, so by the time it is read the user may well have acted on it.
  */
 @Injectable()

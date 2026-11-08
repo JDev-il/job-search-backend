@@ -6,6 +6,12 @@ export type IntentSignalRule = Record<EmailIntent, number>;
 export type TIntentToStatus = Record<EmailIntent, ApplicationStatus>;
 export type EmailIntentSource = 'rules' | 'llm' | 'cache';
 
+/** Why the rule engine did not settle a mail on its own. */
+export type EscalationReason = 'no-signal' | 'low-evidence' | 'competing-signals' | 'subject-only';
+
+/** What became of a mail the rule engine did not settle. */
+export type EscalationOutcome = 'held' | 'model-answered' | 'model-declined' | 'model-failed';
+
 // Email data shapes
 export interface ParsedEmail {
   messageId?: string;
@@ -72,6 +78,10 @@ export interface EmailClassificationResult {
   matchedRules?: EmailSignalRule[];
   reasoning?: string;
   source: EmailIntentSource;
+  /** Present when the rules did not settle the mail: why, and what became of it. */
+  escalation?: { reason: EscalationReason; outcome: EscalationOutcome };
+  /** The answer may be suggested to the user but never applied on its own. */
+  reviewOnly?: boolean;
 }
 
 
@@ -84,6 +94,14 @@ export interface ClassifyOptions {
    * the server. Mail the rules matched but could not settle is unaffected.
    */
   llmWithoutRuleMatch?: boolean;
+  /**
+   * May the LLM read a mail the rules matched only weakly (less evidence than
+   * EMAIL_CLASSIFICATION_MIN_EVIDENCE) or only by its subject? Defaults to true.
+   * Contested mail (competing signals) always may be read: that is real ambiguity.
+   * When false, weak-evidence mail is dropped and subject-only mail is kept as a
+   * review-only suggested action, so neither leaves the server.
+   */
+  llmForWeakEvidence?: boolean;
 }
 
 // Cache entry

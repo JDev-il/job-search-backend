@@ -1,36 +1,36 @@
 import { ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { QueryFailedError, Repository } from 'typeorm';
-import { PendingActionEntity } from '../entities/pending-action.entity';
-import { PendingActionResolution } from '../enums/pending-action.enum';
-import { CreatePendingActionInput } from '../interfaces/pending-action.interface';
+import { SuggestedActionEntity } from '../entities/suggested-action.entity';
+import { SuggestedActionResolution } from '../enums/suggested-action.enum';
+import { CreateSuggestedActionInput } from '../interfaces/suggested-action.interface';
 
 @Injectable()
-export class PendingActionsService {
-  private readonly logger = new Logger(PendingActionsService.name);
+export class SuggestedActionsService {
+  private readonly logger = new Logger(SuggestedActionsService.name);
 
   constructor(
-    @InjectRepository(PendingActionEntity)
-    private readonly repo: Repository<PendingActionEntity>,
+    @InjectRepository(SuggestedActionEntity)
+    private readonly repo: Repository<SuggestedActionEntity>,
   ) { }
 
-  async create(input: CreatePendingActionInput): Promise<PendingActionEntity | null> {
+  async create(input: CreateSuggestedActionInput): Promise<SuggestedActionEntity | null> {
     const entity = this.repo.create({
       userId: input.userId,
       jobId: input.jobId ?? null,
       type: input.type,
       evidence: input.evidence,
-      proposedChange: input.proposedChange,
+      suggestedChange: input.suggestedChange,
       question: input.question,
       gmailMessageId: input.gmailMessageId,
-      resolution: PendingActionResolution.PENDING,
+      resolution: SuggestedActionResolution.PENDING,
     });
     try {
       return await this.repo.save(entity);
     } catch (err) {
       if (err instanceof QueryFailedError && /unique|duplicate/i.test(err.message)) {
         this.logger.debug(
-          `Skipped duplicate PendingAction for user=${input.userId} message=${input.gmailMessageId}`,
+          `Skipped duplicate SuggestedAction for user=${input.userId} message=${input.gmailMessageId}`,
         );
         return null;
       }
@@ -38,14 +38,14 @@ export class PendingActionsService {
     }
   }
 
-  async listPendingForUser(userId: number): Promise<PendingActionEntity[]> {
+  async listPendingForUser(userId: number): Promise<SuggestedActionEntity[]> {
     return this.repo.find({
-      where: { userId, resolution: PendingActionResolution.PENDING },
+      where: { userId, resolution: SuggestedActionResolution.PENDING },
       order: { createdAt: 'DESC' },
     });
   }
 
-  async getOwned(userId: number, id: number): Promise<PendingActionEntity> {
+  async getOwned(userId: number, id: number): Promise<SuggestedActionEntity> {
     const action = await this.repo.findOne({ where: { id, userId } });
     if (!action) {
       throw new NotFoundException('Pending action not found');
@@ -55,11 +55,11 @@ export class PendingActionsService {
 
   async markResolved(
     id: number,
-    resolution: PendingActionResolution,
-  ): Promise<PendingActionEntity> {
+    resolution: SuggestedActionResolution,
+  ): Promise<SuggestedActionEntity> {
     const action = await this.repo.findOne({ where: { id } });
     if (!action) throw new NotFoundException('Pending action not found');
-    if (action.resolution !== PendingActionResolution.PENDING) {
+    if (action.resolution !== SuggestedActionResolution.PENDING) {
       throw new ConflictException(`Pending action already ${action.resolution}`);
     }
     action.resolution = resolution;

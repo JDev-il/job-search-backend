@@ -192,14 +192,14 @@ describe('GmailProcessingService: message handling policy', () => {
       findMatchingApplication: jest.fn().mockResolvedValue(over.existing ?? null),
       setStatus: jest.fn().mockResolvedValue(undefined),
     };
-    const pendingActionsService = { create: jest.fn().mockResolvedValue({}) };
+    const suggestedActionsService = { create: jest.fn().mockResolvedValue({}) };
     const service = new GmailProcessingService(
-      userService as any, gmailApiService as any, classificationService as any, jobSearchService as any, pendingActionsService as any,
+      userService as any, gmailApiService as any, classificationService as any, jobSearchService as any, suggestedActionsService as any,
     );
     for (const level of ['log', 'debug', 'warn', 'error'] as const) {
       jest.spyOn((service as any).logger, level).mockImplementation(() => undefined);
     }
-    return { service, userService, gmailApiService, classificationService, jobSearchService, pendingActionsService };
+    return { service, userService, gmailApiService, classificationService, jobSearchService, suggestedActionsService };
   };
 
   describe('which mail may reach the model', () => {
@@ -237,14 +237,28 @@ describe('GmailProcessingService: message handling policy', () => {
       expect(await allowedFor(undefined)).toBe(false);
     });
 
-    it('does nothing with a mail the model was not allowed to read: no proposal, no edit', async () => {
-      const { service, pendingActionsService, jobSearchService } = build({
+    it.each([
+      ['greenhouse.io', true],
+      ['acme.com', false],
+      ['indeed.com', false],
+    ])('holds weakly matched mail to the same rule: from %s the model may read it: %s', async (domain, expected) => {
+      const { service, classificationService } = build({
+        fetchMessage: jest.fn().mockResolvedValue(email('m1', { senderDomain: domain })),
+      });
+
+      await service.processNotification('me@gmail.com', '200');
+
+      expect(classificationService.classify.mock.calls[0][1]?.llmForWeakEvidence).toBe(expected);
+    });
+
+    it('does nothing with a mail the model was not allowed to read: no suggested action, no edit', async () => {
+      const { service, suggestedActionsService, jobSearchService } = build({
         classify: jest.fn().mockResolvedValue({ intent: 'unknown', confidence: 0, source: 'rules' }),
       });
 
       await service.processNotification('me@gmail.com', '200');
 
-      expect(pendingActionsService.create).not.toHaveBeenCalled();
+      expect(suggestedActionsService.create).not.toHaveBeenCalled();
       expect(jobSearchService.setStatus).not.toHaveBeenCalled();
     });
 
@@ -310,7 +324,7 @@ describe('GmailProcessingService: message handling policy', () => {
       ApplicationStatus.ARCHIVED,
       ApplicationStatus.PASSED,
     ])('never touches an application the user has closed (%s)', async (status) => {
-      const { service, jobSearchService, pendingActionsService } = build({
+      const { service, jobSearchService, suggestedActionsService } = build({
         linked: linked(status),
         classify: jest.fn().mockResolvedValue(rules(ApplicationStatus.AWAITING_RESPONSE)),
       });
@@ -318,11 +332,11 @@ describe('GmailProcessingService: message handling policy', () => {
       await service.processNotification('me@gmail.com', '200');
 
       expect(jobSearchService.setStatus).not.toHaveBeenCalled();
-      expect(pendingActionsService.create).not.toHaveBeenCalled();
+      expect(suggestedActionsService.create).not.toHaveBeenCalled();
     });
 
     it('does nothing when the application already has the suggested status', async () => {
-      const { service, jobSearchService, pendingActionsService } = build({
+      const { service, jobSearchService, suggestedActionsService } = build({
         linked: linked(ApplicationStatus.AWAITING_RESPONSE),
         classify: jest.fn().mockResolvedValue(llm(ApplicationStatus.AWAITING_RESPONSE)),
       });
@@ -330,11 +344,11 @@ describe('GmailProcessingService: message handling policy', () => {
       await service.processNotification('me@gmail.com', '200');
 
       expect(jobSearchService.setStatus).not.toHaveBeenCalled();
-      expect(pendingActionsService.create).not.toHaveBeenCalled();
+      expect(suggestedActionsService.create).not.toHaveBeenCalled();
     });
 
     it('still auto-applies a clear rules match on an open application (unchanged behaviour)', async () => {
-      const { service, jobSearchService, pendingActionsService } = build({
+      const { service, jobSearchService, suggestedActionsService } = build({
         linked: linked(ApplicationStatus.AWAITING_RESPONSE),
         classify: jest.fn().mockResolvedValue(rules(ApplicationStatus.REJECTED)),
       });
@@ -342,7 +356,33 @@ describe('GmailProcessingService: message handling policy', () => {
       await service.processNotification('me@gmail.com', '200');
 
       expect(jobSearchService.setStatus).toHaveBeenCalledWith(3, 9, ApplicationStatus.REJECTED);
-      expect(pendingActionsService.create).not.toHaveBeenCalled();
+      expect(suggestedActionsService.create).not.toHaveBeenCalled();
+    });
+
+    const reviewOnly = (suggestedStatus = 'Rejected') => ({ ...rules(suggestedStatus), confidence: 0.6, reviewOnly: true });
+
+    it('only suggests a review-only answer on a thread already linked to an application', async () => {
+      const { service, jobSearchService, suggestedActionsService } = build({
+        linked: linked(ApplicationStatus.AWAITING_RESPONSE),
+        classify: jest.fn().mockResolvedValue(reviewOnly(ApplicationStatus.REJECTED)),
+      });
+
+      await service.processNotification('me@gmail.com', '200');
+
+      expect(jobSearchService.setStatus).not.toHaveBeenCalled();
+      expect(suggestedActionsService.create).toHaveBeenCalledTimes(1);
+    });
+
+    it('only suggests a review-only answer on an application matched by company name', async () => {
+      const { service, jobSearchService, suggestedActionsService } = build({
+        existing: { jobId: 9, companyName: 'Acme', status: ApplicationStatus.AWAITING_RESPONSE },
+        classify: jest.fn().mockResolvedValue(reviewOnly(ApplicationStatus.REJECTED)),
+      });
+
+      await service.processNotification('me@gmail.com', '200');
+
+      expect(jobSearchService.setStatus).not.toHaveBeenCalled();
+      expect(suggestedActionsService.create).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -369,15 +409,15 @@ describe('GmailProcessingService: message handling policy', () => {
       expect(await matchedAgainst(domain)).toBe(expected);
     });
 
-    it('proposes the real company for a new application on a two-part domain', async () => {
-      const { service, pendingActionsService } = build({
+    it('suggests the real company for a new application on a two-part domain', async () => {
+      const { service, suggestedActionsService } = build({
         fetchMessage: jest.fn().mockResolvedValue(email('m1', { senderDomain: 'hr.newco.co.il' })),
         classify: jest.fn().mockResolvedValue({ intent: 'confirmation', confidence: 0.9, source: 'rules', suggestedStatus: ApplicationStatus.AWAITING_RESPONSE }),
       });
 
       await service.processNotification('me@gmail.com', '200');
 
-      expect(pendingActionsService.create).toHaveBeenCalledWith(expect.objectContaining({ question: expect.stringContaining('"newco"') }));
+      expect(suggestedActionsService.create).toHaveBeenCalledWith(expect.objectContaining({ question: expect.stringContaining('"newco"') }));
     });
   });
 
@@ -417,8 +457,8 @@ describe('GmailProcessingService: message handling policy', () => {
     const open = { jobId: 9, companyName: 'Acme', status: ApplicationStatus.AWAITING_RESPONSE };
     const gate = () => { let release!: () => void; const promise = new Promise<string[]>((r) => { release = () => r([]); }); return { promise, release }; };
 
-    it('only queues proposals, never edits the table, and still moves the cursor', async () => {
-      const { service, userService, jobSearchService, pendingActionsService } = build({
+    it('only queues suggested actions, never edits the table, and still moves the cursor', async () => {
+      const { service, userService, jobSearchService, suggestedActionsService } = build({
         linked: open,
         classify: jest.fn().mockResolvedValue(rules(ApplicationStatus.REJECTED)), // live, this would auto-apply
       });
@@ -426,7 +466,7 @@ describe('GmailProcessingService: message handling policy', () => {
       await service.processNotification('me@gmail.com', '500', { queueOnly: true });
 
       expect(jobSearchService.setStatus).not.toHaveBeenCalled();
-      expect(pendingActionsService.create).toHaveBeenCalledTimes(1);
+      expect(suggestedActionsService.create).toHaveBeenCalledTimes(1);
       expect(userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '500');
     });
 
@@ -463,8 +503,8 @@ describe('GmailProcessingService: message handling policy', () => {
   });
 
   describe('backfill', () => {
-    it('replays the recent mail oldest-first and only ever queues proposals, never edits the table', async () => {
-      const { service, jobSearchService, pendingActionsService, gmailApiService } = build({
+    it('replays the recent mail oldest-first and only ever queues suggested actions, never edits the table', async () => {
+      const { service, jobSearchService, suggestedActionsService, gmailApiService } = build({
         ids: ['old', 'new'],
         linked: { jobId: 9, companyName: 'Acme', status: ApplicationStatus.AWAITING_RESPONSE },
         classify: jest.fn().mockResolvedValue(rules(ApplicationStatus.REJECTED)), // a rules match: live, this would auto-apply
@@ -475,12 +515,12 @@ describe('GmailProcessingService: message handling policy', () => {
       expect(gmailApiService.listRecentMessageIds).toHaveBeenCalledWith(3, 7, 50);
       expect(gmailApiService.fetchMessage.mock.calls.map(([, id]: [number, string]) => id)).toEqual(['old', 'new']);
       expect(jobSearchService.setStatus).not.toHaveBeenCalled();
-      expect(pendingActionsService.create).toHaveBeenCalledTimes(2);
+      expect(suggestedActionsService.create).toHaveBeenCalledTimes(2);
     });
 
     it('also queues, rather than applies, when the mail matches an application by company name', async () => {
       const open = { jobId: 9, companyName: 'Acme', status: ApplicationStatus.AWAITING_RESPONSE };
-      const { service, jobSearchService, pendingActionsService } = build({
+      const { service, jobSearchService, suggestedActionsService } = build({
         existing: open, // no linked thread: this goes through findMatchingApplication
         classify: jest.fn().mockResolvedValue(rules(ApplicationStatus.REJECTED)),
       });
@@ -488,12 +528,12 @@ describe('GmailProcessingService: message handling policy', () => {
       await service.backfillRecent(3);
 
       expect(jobSearchService.setStatus).not.toHaveBeenCalled();
-      expect(pendingActionsService.create).toHaveBeenCalledTimes(1);
+      expect(suggestedActionsService.create).toHaveBeenCalledTimes(1);
     });
 
     it('control: the same company-name match from live mail still auto-applies', async () => {
       const open = { jobId: 9, companyName: 'Acme', status: ApplicationStatus.AWAITING_RESPONSE };
-      const { service, jobSearchService, pendingActionsService } = build({
+      const { service, jobSearchService, suggestedActionsService } = build({
         existing: open,
         classify: jest.fn().mockResolvedValue(rules(ApplicationStatus.REJECTED)),
       });
@@ -501,7 +541,7 @@ describe('GmailProcessingService: message handling policy', () => {
       await service.processNotification('me@gmail.com', '200');
 
       expect(jobSearchService.setStatus).toHaveBeenCalledWith(3, 9, ApplicationStatus.REJECTED);
-      expect(pendingActionsService.create).not.toHaveBeenCalled();
+      expect(suggestedActionsService.create).not.toHaveBeenCalled();
     });
 
     it('allows one backfill per user per cooldown window', () => {

@@ -5,8 +5,8 @@ import { EmailIntent, RuleField } from "../emails/enums/email.enum";
 import { IntentSignalRule, NormalizedEmail } from "../emails/interfaces/email.interface";
 import { MCPBasePayload, MCPRequestDto } from "../mcp/dto/mcp.dto";
 import { ProcessType } from "../mcp/enum/process.enum";
-import { PendingActionResponseDto } from "../pending-actions/dto/pending-action.dto";
-import { PendingActionEntity } from "../pending-actions/entities/pending-action.entity";
+import { SuggestedActionResponseDto } from "../suggested-actions/dto/suggested-action.dto";
+import { SuggestedActionEntity } from "../suggested-actions/entities/suggested-action.entity";
 
 @Injectable()
 export class HelperService {
@@ -70,14 +70,14 @@ export class HelperService {
     }
   }
 
-  public toResponse(entity: PendingActionEntity): PendingActionResponseDto {
+  public toResponse(entity: SuggestedActionEntity): SuggestedActionResponseDto {
     return {
       id: entity.id,
       type: entity.type,
       question: entity.question,
       jobId: entity.jobId,
       evidence: entity.evidence,
-      proposedChange: entity.proposedChange,
+      proposedChange: entity.suggestedChange,
       resolution: entity.resolution,
       createdAt: entity.createdAt,
       resolvedAt: entity.resolvedAt,

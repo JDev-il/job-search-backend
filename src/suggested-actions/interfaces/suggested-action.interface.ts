@@ -1,25 +1,25 @@
 import { ApplicationStatus } from '../../applications/enums/application-status.enum';
 import { EmailIntent } from '../../emails/enums/email.enum';
 import { EmailIntentSource } from '../../emails/interfaces/email.interface';
-import { PendingActionType } from '../enums/pending-action.enum';
+import { SuggestedActionType } from '../enums/suggested-action.enum';
 
 
 
-export interface CreatePendingActionInput {
+export interface CreateSuggestedActionInput {
   userId: number;
   jobId?: number | null;
-  type: PendingActionType;
-  evidence: PendingActionEvidence;
-  proposedChange: PendingActionProposedChange;
+  type: SuggestedActionType;
+  evidence: SuggestedActionEvidence;
+  suggestedChange: SuggestedChange;
   question: string;
   gmailMessageId: string;
 }
 
 /**
- * Evidence stored on a PendingAction. Holds ids and a short snippet only —
+ * Evidence stored on a SuggestedAction. Holds ids and a short snippet only —
  * never raw email bodies.
  */
-export interface PendingActionEvidence {
+export interface SuggestedActionEvidence {
   gmailMessageId: string;
   gmailThreadId?: string;
   senderDomain?: string;
@@ -33,14 +33,14 @@ export interface PendingActionEvidence {
     reasoning?: string;
   };
   /** Top candidate applications for LINK_THREAD_TO_APPLICATION. */
-  candidates?: PendingActionCandidate[];
+  candidates?: SuggestedActionCandidate[];
   /** Company name extracted from sender (non-ATS) or display name (ATS). */
   extractedCompanyName?: string;
   /** True when sender domain belongs to a known ATS platform. */
   isAtsDomain?: boolean;
 }
 
-export interface PendingActionCandidate {
+export interface SuggestedActionCandidate {
   jobId: number;
   companyName: string;
   status: string;
@@ -49,32 +49,32 @@ export interface PendingActionCandidate {
 
 /**
  * The mutation that will be performed if the user accepts. Type-discriminated
- * by the parent PendingActionType.
+ * by the parent SuggestedActionType.
  */
-export type PendingActionProposedChange =
-  | StatusChangeProposed
-  | AutoCreateApplicationProposed
-  | LinkThreadToApplicationProposed
-  | DraftFollowUpProposed;
+export type SuggestedChange =
+  | StatusChangeSuggested
+  | AutoCreateApplicationSuggested
+  | LinkThreadToApplicationSuggested
+  | DraftFollowUpSuggested;
 
-export interface StatusChangeProposed {
-  kind: PendingActionType.StatusChange;
+export interface StatusChangeSuggested {
+  kind: SuggestedActionType.StatusChange;
   jobId: number;
   fromStatus: string;
   toStatus: ApplicationStatus;
   intent: EmailIntent;
 }
 
-export interface AutoCreateApplicationProposed {
-  kind: PendingActionType.AutoCreateApplication;
+export interface AutoCreateApplicationSuggested {
+  kind: SuggestedActionType.AutoCreateApplication;
   companyName: string;
   status: ApplicationStatus;
   intent: EmailIntent;
   threadId?: string;
 }
 
-export interface LinkThreadToApplicationProposed {
-  kind: PendingActionType.LinkThreadToApplication;
+export interface LinkThreadToApplicationSuggested {
+  kind: SuggestedActionType.LinkThreadToApplication;
   threadId: string;
   /**
    * On accept, the user picks one of evidence.candidates. The chosen jobId is
@@ -85,7 +85,7 @@ export interface LinkThreadToApplicationProposed {
   toStatus?: ApplicationStatus;
 }
 
-export interface DraftFollowUpProposed {
-  kind: PendingActionType.DraftFollowUp;
+export interface DraftFollowUpSuggested {
+  kind: SuggestedActionType.DraftFollowUp;
   jobId?: number;
 }

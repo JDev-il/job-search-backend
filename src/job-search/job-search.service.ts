@@ -99,7 +99,7 @@ export class JobSearchService {
   }
 
   /**
-   * For a proposal to add an application that the user may already have added
+   * For a suggested action to add an application that the user may already have added
    * themselves: finds their open application for the company and, if it isn't
    * linked to a Gmail thread yet, attaches this one so later mail in the thread
    * routes straight to it. Returns the application, or null if there is none.

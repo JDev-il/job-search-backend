@@ -6,12 +6,12 @@ import { EmailClassificationResult, ParsedEmail } from '../../emails/interfaces/
 import { EmailClassificationService } from '../../emails/services/email-classification.service';
 import { JobSearchEntity } from '../../job-search/entities/job-search.entity';
 import { JobSearchService } from '../../job-search/job-search.service';
-import { PendingActionType } from '../../pending-actions/enums/pending-action.enum';
+import { SuggestedActionType } from '../../suggested-actions/enums/suggested-action.enum';
 import {
-  PendingActionEvidence,
-  PendingActionProposedChange,
-} from '../../pending-actions/interfaces/pending-action.interface';
-import { PendingActionsService } from '../../pending-actions/services/pending-actions.service';
+  SuggestedActionEvidence,
+  SuggestedChange,
+} from '../../suggested-actions/interfaces/suggested-action.interface';
+import { SuggestedActionsService } from '../../suggested-actions/services/suggested-actions.service';
 import { UserService } from '../../users/users.service';
 import { ATS_DOMAINS, JOB_BOARD_DOMAINS } from '../constants/gmail-data';
 import { GmailHistoryExpiredException } from '../exceptions/gmail-history-expired.exception';
@@ -36,7 +36,7 @@ export class GmailProcessingService {
     private readonly gmailApiService: GmailApiService,
     private readonly classificationService: EmailClassificationService,
     private readonly jobSearchService: JobSearchService,
-    private readonly pendingActionsService: PendingActionsService,
+    private readonly suggestedActionsService: SuggestedActionsService,
   ) { }
 
   /**
@@ -61,7 +61,7 @@ export class GmailProcessingService {
    * takes over rather than queueing behind it forever.
    *
    * `queueOnly` marks a catch-up pass (see GmailCatchUpService): it only ever
-   * queues proposals. It applies to that pass alone, since anything that
+   * queues suggested actions. It applies to that pass alone, since anything that
    * queued up behind it came from real pushes. And a catch-up has nothing to
    * add to a pass that is already running, so it drops out instead of queueing.
    */
@@ -161,13 +161,17 @@ export class GmailProcessingService {
         // Mail the rules saw nothing in reaches the model only from a platform
         // that carries application mail. Everything else (security alerts,
         // receipts, newsletters, job-board alerts) is answered by the rules alone.
+        const fromApplicationPlatform = this.isApplicationPlatform(parsedEmail.senderDomain);
         const result = await this.classificationService.classify(parsedEmail, {
-          llmWithoutRuleMatch: this.isApplicationPlatform(parsedEmail.senderDomain),
+          llmWithoutRuleMatch: fromApplicationPlatform,
+          // Mail the rules matched only weakly is held to the same rule.
+          llmForWeakEvidence: fromApplicationPlatform,
         });
 
         // `source` tells held mail (rules) from model answers (llm), for counting.
         this.logger.log(
-          `[${messageId}] intent=${result.intent}, status=${result.suggestedStatus}, source=${result.source}, domain=${parsedEmail.senderDomain}`,
+          `[${messageId}] intent=${result.intent}, status=${result.suggestedStatus}, source=${result.source}, domain=${parsedEmail.senderDomain}` +
+          (result.escalation ? `, escalation=${result.escalation.reason}/${result.escalation.outcome}` : ''),
         );
 
         if (result.suggestedStatus && parsedEmail.senderDomain) {
@@ -220,19 +224,19 @@ export class GmailProcessingService {
    * a classification per message.
    *
    * Replays oldest-first, so the newest email is seen last, and only ever
-   * queues proposals: old mail must not silently overwrite what the user has
+   * queues suggested actions: old mail must not silently overwrite what the user has
    * set by hand since.
    */
   public async backfillRecent(userId: number): Promise<void> {
     const messageIds = await this.gmailApiService.listRecentMessageIds(userId, BACKFILL_DAYS, BACKFILL_MAX_MESSAGES);
-    this.logger.log(`Backfill for user ${userId}: ${messageIds.length} message(s) from the last ${BACKFILL_DAYS} days, proposals only`);
+    this.logger.log(`Backfill for user ${userId}: ${messageIds.length} message(s) from the last ${BACKFILL_DAYS} days, suggested actions only`);
     await this.processMessages(userId, messageIds, { queueOnly: true });
   }
 
   /**
    * Routing rules:
    *  - rules-source classifications with a match → auto-apply (keeps current behavior).
-   *  - LLM-source classifications → emit STATUS_CHANGE pending action.
+   *  - LLM-source classifications → emit STATUS_CHANGE suggested action.
    *  - ATS-domain sender, regardless of source → emit LINK_THREAD_TO_APPLICATION
    *    with a candidate set, since the domain stub ("workday") gives no signal.
    *  - No match + intent=CONFIRMATION → emit AUTO_CREATE_APPLICATION.
@@ -253,7 +257,7 @@ export class GmailProcessingService {
     if (email.threadId) {
       const linked = await this.jobSearchService.findByThreadId(userId, email.threadId);
       if (linked) {
-        await this.proposeOrApplyStatusChange(userId, email, result, linked, /*forceQueue*/ queueOnly);
+        await this.suggestOrApplyStatusChange(userId, email, result, linked, /*forceQueue*/ queueOnly || !!result.reviewOnly);
         return;
       }
     }
@@ -267,9 +271,10 @@ export class GmailProcessingService {
     const existing = await this.jobSearchService.findMatchingApplication(userId, companyName);
 
     if (existing) {
-      // Force queue when LLM was the source — we don't auto-apply lower-confidence calls.
-      const forceQueue = result.source === 'llm' || queueOnly;
-      await this.proposeOrApplyStatusChange(userId, email, result, existing, forceQueue);
+      // Force queue when LLM was the source — we don't auto-apply lower-confidence calls —
+      // and for a review-only answer (the rules' weak verdict kept when the model could not be asked).
+      const forceQueue = result.source === 'llm' || !!result.reviewOnly || queueOnly;
+      await this.suggestOrApplyStatusChange(userId, email, result, existing, forceQueue);
       return;
     }
 
@@ -288,7 +293,7 @@ export class GmailProcessingService {
     );
   }
 
-  private async proposeOrApplyStatusChange(
+  private async suggestOrApplyStatusChange(
     userId: number,
     email: ParsedEmail,
     result: EmailClassificationResult,
@@ -299,7 +304,7 @@ export class GmailProcessingService {
     const current = target.status as ApplicationStatus;
 
     // Same rule the accept path enforces: a closed application is reopened by
-    // the user, never by an email. (Queueing would only make a proposal that
+    // the user, never by an email. (Queueing would only make a suggested action that
     // can't be accepted.)
     if (TERMINAL_STATUSES.has(current)) {
       this.logger.log(`Skipped job ${target.jobId} (${target.companyName}): already closed (${current})`);
@@ -322,19 +327,19 @@ export class GmailProcessingService {
 
     // Queue for user confirmation.
     const evidence = this.buildEvidence(email, result);
-    const proposed: PendingActionProposedChange = {
-      kind: PendingActionType.StatusChange,
+    const suggested: SuggestedChange = {
+      kind: SuggestedActionType.StatusChange,
       jobId: target.jobId,
       fromStatus: target.status,
       toStatus: suggestedStatus,
       intent: result.intent,
     };
-    await this.pendingActionsService.create({
+    await this.suggestedActionsService.create({
       userId,
       jobId: target.jobId,
-      type: PendingActionType.StatusChange,
+      type: SuggestedActionType.StatusChange,
       evidence,
-      proposedChange: proposed,
+      suggestedChange: suggested,
       question: `Mark "${target.companyName}" as ${suggestedStatus}?`,
       gmailMessageId: email.messageId,
     });
@@ -347,18 +352,18 @@ export class GmailProcessingService {
     companyName: string,
   ): Promise<void> {
     const evidence = this.buildEvidence(email, result, { extractedCompanyName: companyName });
-    const proposed: PendingActionProposedChange = {
-      kind: PendingActionType.AutoCreateApplication,
+    const suggested: SuggestedChange = {
+      kind: SuggestedActionType.AutoCreateApplication,
       companyName,
       status: result.suggestedStatus!,
       intent: result.intent,
       threadId: email.threadId,
     };
-    await this.pendingActionsService.create({
+    await this.suggestedActionsService.create({
       userId,
-      type: PendingActionType.AutoCreateApplication,
+      type: SuggestedActionType.AutoCreateApplication,
       evidence,
-      proposedChange: proposed,
+      suggestedChange: suggested,
       question: `Add a new application for "${companyName}" (${result.suggestedStatus})?`,
       gmailMessageId: email.messageId,
     });
@@ -402,18 +407,18 @@ export class GmailProcessingService {
       })),
     });
     const intentValid = result.suggestedStatus !== undefined;
-    const proposed: PendingActionProposedChange = {
-      kind: PendingActionType.LinkThreadToApplication,
+    const suggested: SuggestedChange = {
+      kind: SuggestedActionType.LinkThreadToApplication,
       threadId: email.threadId,
       intent: result.intent,
       toStatus: intentValid ? result.suggestedStatus : undefined,
     };
     const hint = email.senderDisplayName ?? fallbackCompanyName ?? email.senderDomain ?? 'this thread';
-    await this.pendingActionsService.create({
+    await this.suggestedActionsService.create({
       userId,
-      type: PendingActionType.LinkThreadToApplication,
+      type: SuggestedActionType.LinkThreadToApplication,
       evidence,
-      proposedChange: proposed,
+      suggestedChange: suggested,
       question: `Which application does this email from "${hint}" belong to?`,
       gmailMessageId: email.messageId,
     });
@@ -422,8 +427,8 @@ export class GmailProcessingService {
   private buildEvidence(
     email: ParsedEmail,
     result: EmailClassificationResult,
-    extra: Partial<PendingActionEvidence> = {},
-  ): PendingActionEvidence {
+    extra: Partial<SuggestedActionEvidence> = {},
+  ): SuggestedActionEvidence {
     return {
       gmailMessageId: email.messageId,
       gmailThreadId: email.threadId,

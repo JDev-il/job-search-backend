@@ -60,7 +60,7 @@ export class GmailAuthController {
   /**
    * Opt-in catch-up of the last few days of mail, for after a (re)connect.
    * Starts in the background and answers at once; the results arrive as
-   * proposals (GET /pending-actions), never as silent edits to the table.
+   * suggested actions (GET /pending-actions), never as silent edits to the table.
    */
   @UseGuards(JwtAuthGuard)
   @Post('backfill')

@@ -11,7 +11,11 @@ import { HelperService } from '../../services/helper.service';
 import { EmailIntent } from '../enums/email.enum';
 import { LLMClassificationResult } from '../interfaces/email.interface';
 import { EmailIntentMapper } from '../mapper/email-intent.mapper';
-import { EMAIL_CLASSIFICATION_LLM_THRESHOLD, EmailClassificationService } from './email-classification.service';
+import {
+  EMAIL_CLASSIFICATION_LLM_ACCEPT_CONFIDENCE,
+  EMAIL_CLASSIFICATION_LLM_THRESHOLD,
+  EmailClassificationService,
+} from './email-classification.service';
 import { EmailLLMClassificationService } from './email-llm-classification.service';
 import { EmailNormalizerService } from './email-normalize.service';
 
@@ -288,6 +292,216 @@ describe('EmailClassificationService', () => {
       expect(ruleResultArg.source).toBe('rules');
       expect(ruleResultArg.matchedRules.length).toBeGreaterThan(0);
       expect(ruleResultArg.confidence).toBeLessThan(EMAIL_CLASSIFICATION_LLM_THRESHOLD);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Escalation scope: what may reach the model, and what is done with its answer
+  // -------------------------------------------------------------------------
+
+  describe('escalation guards', () => {
+    // One weak phrase (weight 3) and nothing else
+    const weakOnly = { subject: 'Hello', bodyText: 'We have received your application.', sender: 'hr@acme.com' };
+    // A newsletter line that used to settle as a rejection at confidence 1.0
+    const newsletter = { subject: 'Weekly digest', bodyText: 'Thank you for your interest in our weekly digest.', sender: 'news@acme.com' };
+    // Two weak phrases of the same intent corroborate each other (3 + 2)
+    const corroborated = {
+      subject: 'Update',
+      bodyText: 'We have received your application. Our team will review your application.',
+      sender: 'hr@acme.com',
+    };
+    // Only the subject says anything
+    const subjectOnly = { subject: 'Application received', bodyText: 'A recruiter will be in touch.', sender: 'jobs@acme.com' };
+    const heldAll = { llmWithoutRuleMatch: false, llmForWeakEvidence: false };
+    const httpError = (status: number) =>
+      Object.assign(new Error(`Request failed with status code ${status}`), {
+        response: { status },
+        config: { data: 'MAIL-CONTENT-THAT-MUST-NOT-BE-LOGGED' },
+      });
+    const loggedText = () =>
+      [Logger.prototype.debug, Logger.prototype.log, Logger.prototype.warn]
+        .flatMap((fn) => (fn as unknown as jest.Mock).mock.calls)
+        .flat()
+        .join(' ');
+
+    describe('what may reach the model', () => {
+      it('a single weak phrase no longer settles a mail: it goes to the model as low-evidence', async () => {
+        llmService.classify.mockResolvedValueOnce(makeLlmResult({ intent: EmailIntent.UNKNOWN, confidence: 0.9 }));
+
+        const result = await service.classify(newsletter);
+
+        expect(llmService.classify).toHaveBeenCalledTimes(1);
+        expect(result.source).toBe('llm');
+        expect(result.escalation).toEqual({ reason: 'low-evidence', outcome: 'model-answered' });
+      });
+
+      it('two weak phrases of one intent corroborate each other and settle without the model', async () => {
+        const result = await service.classify(corroborated);
+
+        expect(llmService.classify).not.toHaveBeenCalled();
+        expect(result.source).toBe('rules');
+        expect(result.intent).toBe(EmailIntent.CONFIRMATION);
+        expect(result.escalation).toBeUndefined();
+        expect(result.reviewOnly).toBeUndefined();
+      });
+
+      it('weak evidence from a sender the model may not read is dropped: nothing to suggest', async () => {
+        const result = await service.classify(newsletter, { llmForWeakEvidence: false });
+
+        expect(llmService.classify).not.toHaveBeenCalled();
+        expect(result.source).toBe('rules');
+        expect(result.suggestedStatus).toBeUndefined();
+        expect(result.reviewOnly).toBeUndefined();
+        expect(result.escalation).toEqual({ reason: 'low-evidence', outcome: 'held' });
+      });
+
+      it('a subject-only mail from a sender the model may not read stays with the rules, as a review-only suggested action', async () => {
+        const result = await service.classify(subjectOnly, { llmForWeakEvidence: false });
+
+        expect(llmService.classify).not.toHaveBeenCalled();
+        expect(result.suggestedStatus).toBe(ApplicationStatus.AWAITING_RESPONSE);
+        expect(result.reviewOnly).toBe(true);
+        expect(result.escalation).toEqual({ reason: 'subject-only', outcome: 'held' });
+      });
+
+      it('weak and subject-only mail from a sender the model may read still reaches it', async () => {
+        llmService.classify.mockResolvedValue(makeLlmResult({ intent: EmailIntent.CONFIRMATION, confidence: 0.9 }));
+        const allowed = { llmWithoutRuleMatch: true, llmForWeakEvidence: true };
+
+        await service.classify(subjectOnly, allowed);
+        await service.classify(weakOnly, allowed);
+
+        expect(llmService.classify).toHaveBeenCalledTimes(2);
+      });
+
+      it('contested mail reaches the model whoever the sender is', async () => {
+        llmService.classify.mockResolvedValueOnce(makeLlmResult());
+
+        await service.classify(SAMPLES.ambiguousPolite, heldAll);
+
+        expect(llmService.classify).toHaveBeenCalledTimes(1);
+      });
+
+      it('without options (the manual /classify endpoint) weak-evidence mail still goes to the model', async () => {
+        llmService.classify.mockResolvedValue(makeLlmResult());
+
+        await service.classify(weakOnly);
+        await service.classify(subjectOnly);
+
+        expect(llmService.classify).toHaveBeenCalledTimes(2);
+      });
+
+      it('mail the rules saw nothing in stays under its own option', async () => {
+        const result = await service.classify(SAMPLES.irrelevantNoise, heldAll);
+
+        expect(llmService.classify).not.toHaveBeenCalled();
+        expect(result.escalation).toEqual({ reason: 'no-signal', outcome: 'held' });
+        expect(result.suggestedStatus).toBeUndefined();
+      });
+    });
+
+    describe("the model's answer", () => {
+      it('is acted on when the model is confident', async () => {
+        llmService.classify.mockResolvedValueOnce(
+          makeLlmResult({ intent: EmailIntent.INTERVIEW, confidence: 0.9, suggestedStatus: ApplicationStatus.INTERVIEW_SCHEDULED }),
+        );
+
+        const result = await service.classify(SAMPLES.ambiguousPolite);
+
+        expect(result.source).toBe('llm');
+        expect(result.suggestedStatus).toBe(ApplicationStatus.INTERVIEW_SCHEDULED);
+        expect(result.escalation).toEqual({ reason: 'competing-signals', outcome: 'model-answered' });
+        expect(result.reviewOnly).toBeUndefined();
+      });
+
+      it('is not acted on when the model is unsure: no status, so nothing is suggested', async () => {
+        llmService.classify.mockResolvedValueOnce(
+          makeLlmResult({ intent: EmailIntent.REJECTION, confidence: 0.4, suggestedStatus: ApplicationStatus.REJECTED }),
+        );
+
+        const result = await service.classify(SAMPLES.ambiguousPolite);
+
+        expect(result.source).toBe('llm');
+        expect(result.suggestedStatus).toBeUndefined();
+        expect(result.escalation).toEqual({ reason: 'competing-signals', outcome: 'model-declined' });
+      });
+
+      it('is acted on at exactly the acceptance threshold', async () => {
+        llmService.classify.mockResolvedValueOnce(
+          makeLlmResult({ intent: EmailIntent.REJECTION, confidence: EMAIL_CLASSIFICATION_LLM_ACCEPT_CONFIDENCE }),
+        );
+
+        const result = await service.classify(SAMPLES.ambiguousPolite);
+
+        expect(result.suggestedStatus).toBe(ApplicationStatus.REJECTED);
+      });
+
+      it('is not acted on one step below the acceptance threshold', async () => {
+        llmService.classify.mockResolvedValueOnce(
+          makeLlmResult({ intent: EmailIntent.REJECTION, confidence: EMAIL_CLASSIFICATION_LLM_ACCEPT_CONFIDENCE - 0.01 }),
+        );
+
+        const result = await service.classify(SAMPLES.ambiguousPolite);
+
+        expect(result.suggestedStatus).toBeUndefined();
+      });
+    });
+
+    describe('when the model call fails', () => {
+      it("keeps the rules' verdict as a review-only suggested action", async () => {
+        llmService.classify.mockRejectedValueOnce(httpError(404));
+
+        const result = await service.classify(SAMPLES.ambiguousPolite); // rules lean INTERVIEW (5 against 3)
+
+        expect(result.source).toBe('rules');
+        expect(result.intent).toBe(EmailIntent.INTERVIEW);
+        expect(result.suggestedStatus).toBe(ApplicationStatus.INTERVIEW_SCHEDULED);
+        expect(result.reviewOnly).toBe(true);
+        expect(result.escalation).toEqual({ reason: 'competing-signals', outcome: 'model-failed' });
+      });
+
+      it('keeps a subject-only confirmation that the model could not be asked about', async () => {
+        llmService.classify.mockRejectedValueOnce(httpError(404));
+
+        const result = await service.classify(subjectOnly);
+
+        expect(result.suggestedStatus).toBe(ApplicationStatus.AWAITING_RESPONSE);
+        expect(result.reviewOnly).toBe(true);
+      });
+
+      it('has nothing to keep when the rules saw nothing', async () => {
+        llmService.classify.mockRejectedValueOnce(httpError(500));
+
+        const result = await service.classify(SAMPLES.irrelevantNoise);
+
+        expect(result.suggestedStatus).toBeUndefined();
+        expect(result.reviewOnly).toBeUndefined();
+        expect(result.escalation).toEqual({ reason: 'no-signal', outcome: 'model-failed' });
+      });
+
+      it('lets a rate limit through, so the caller stops its batch and keeps its place', async () => {
+        const limited = httpError(429);
+        llmService.classify.mockRejectedValueOnce(limited);
+
+        await expect(service.classify(SAMPLES.ambiguousPolite)).rejects.toBe(limited);
+      });
+    });
+
+    describe('logging', () => {
+      it('records the reason and the numbers, never the mail or the error request', async () => {
+        (Logger.prototype.debug as unknown as jest.Mock).mockClear();
+        (Logger.prototype.warn as unknown as jest.Mock).mockClear();
+        llmService.classify.mockRejectedValueOnce(httpError(404));
+
+        await service.classify(SAMPLES.ambiguousPolite);
+
+        const text = loggedText();
+        expect(text).toMatch(/\[Decision\] reason = competing-signals, outcome = model-failed, ruleIntent = interview/);
+        expect(text).toMatch(/agreement = 0\.63, evidence = 5, rulesMatched = 2/);
+        expect(text).not.toContain('MAIL-CONTENT-THAT-MUST-NOT-BE-LOGGED');
+        expect(text.toLowerCase()).not.toContain('following up on your application');
+        expect(text.toLowerCase()).not.toContain('schedule a call');
+      });
     });
   });
 

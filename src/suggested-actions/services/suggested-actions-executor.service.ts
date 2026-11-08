@@ -5,14 +5,14 @@ import {
 } from '../../applications/enums/application-status.enum';
 import { EmailIntentMapper } from '../../emails/mapper/email-intent.mapper';
 import { JobSearchService } from '../../job-search/job-search.service';
-import { AcceptPendingActionDto } from '../dto/pending-action.dto';
-import { PendingActionEntity } from '../entities/pending-action.entity';
-import { PendingActionType } from '../enums/pending-action.enum';
-import { AutoCreateApplicationProposed, LinkThreadToApplicationProposed } from '../interfaces/pending-action.interface';
+import { AcceptSuggestedActionDto } from '../dto/suggested-action.dto';
+import { SuggestedActionEntity } from '../entities/suggested-action.entity';
+import { SuggestedActionType } from '../enums/suggested-action.enum';
+import { AutoCreateApplicationSuggested, LinkThreadToApplicationSuggested } from '../interfaces/suggested-action.interface';
 
 @Injectable()
-export class PendingActionsExecutor {
-  private readonly logger = new Logger(PendingActionsExecutor.name);
+export class SuggestedActionsExecutor {
+  private readonly logger = new Logger(SuggestedActionsExecutor.name);
 
   constructor(
     private readonly jobSearchService: JobSearchService,
@@ -20,30 +20,30 @@ export class PendingActionsExecutor {
   ) { }
 
   /**
-   * Routes an accepted PendingAction to the right mutation. Re-validates
+   * Routes an accepted SuggestedAction to the right mutation. Re-validates
    * isValidForIntent defensively in case the enum changed between creation
    * and acceptance, and rejects status changes against TERMINAL_STATUSES.
    */
-  async execute(action: PendingActionEntity, body: AcceptPendingActionDto): Promise<void> {
+  async execute(action: SuggestedActionEntity, body: AcceptSuggestedActionDto): Promise<void> {
     switch (action.type) {
-      case PendingActionType.StatusChange:
+      case SuggestedActionType.StatusChange:
         return this.executeStatusChange(action);
-      case PendingActionType.AutoCreateApplication:
+      case SuggestedActionType.AutoCreateApplication:
         return this.executeAutoCreate(action);
-      case PendingActionType.LinkThreadToApplication:
+      case SuggestedActionType.LinkThreadToApplication:
         return this.executeLinkThread(action, body);
-      case PendingActionType.DraftFollowUp:
+      case SuggestedActionType.DraftFollowUp:
         // Out of scope.
         this.logger.warn(`DRAFT_FOLLOW_UP execution not implemented (action=${action.id})`);
         return;
     }
   }
 
-  private async executeStatusChange(action: PendingActionEntity): Promise<void> {
-    if (action.proposedChange.kind !== PendingActionType.StatusChange) {
+  private async executeStatusChange(action: SuggestedActionEntity): Promise<void> {
+    if (action.suggestedChange.kind !== SuggestedActionType.StatusChange) {
       throw new BadRequestException('proposedChange does not match action type');
     }
-    const { jobId, toStatus, intent } = action.proposedChange;
+    const { jobId, toStatus, intent } = action.suggestedChange;
     if (!this.intentMapper.isValidForIntent(intent, toStatus)) {
       throw new BadRequestException(
         `Status ${toStatus} is no longer valid for intent ${intent}`,
@@ -61,18 +61,18 @@ export class PendingActionsExecutor {
     await this.jobSearchService.setStatus(action.userId, jobId, toStatus);
   }
 
-  private async executeAutoCreate(action: PendingActionEntity): Promise<void> {
-    if (action.proposedChange.kind !== PendingActionType.AutoCreateApplication) {
+  private async executeAutoCreate(action: SuggestedActionEntity): Promise<void> {
+    if (action.suggestedChange.kind !== SuggestedActionType.AutoCreateApplication) {
       throw new BadRequestException('proposedChange does not match action type');
     }
-    const { companyName, status, intent, threadId } = action.proposedChange as AutoCreateApplicationProposed;
+    const { companyName, status, intent, threadId } = action.suggestedChange as AutoCreateApplicationSuggested;
     if (!this.intentMapper.isValidForIntent(intent, status)) {
       throw new BadRequestException(
         `Status ${status} is no longer valid for intent ${intent}`,
       );
     }
     // The confirmation email usually lands before the user logs the
-    // application, so they may have added it by hand since this was proposed.
+    // application, so they may have added it by hand since this was suggested.
     // Never create a second row for it; just link the thread to theirs.
     const existing = await this.jobSearchService.adoptExisting(action.userId, companyName, threadId);
     if (existing) {
@@ -90,10 +90,10 @@ export class PendingActionsExecutor {
   }
 
   private async executeLinkThread(
-    action: PendingActionEntity,
-    body: AcceptPendingActionDto,
+    action: SuggestedActionEntity,
+    body: AcceptSuggestedActionDto,
   ): Promise<void> {
-    if (action.proposedChange.kind !== PendingActionType.LinkThreadToApplication) {
+    if (action.suggestedChange.kind !== SuggestedActionType.LinkThreadToApplication) {
       throw new BadRequestException('proposedChange does not match action type');
     }
     const { jobId } = body;
@@ -108,7 +108,7 @@ export class PendingActionsExecutor {
     if (!target) {
       throw new NotFoundException(`Application ${jobId} not found`);
     }
-    const { threadId, toStatus, intent } = action.proposedChange as LinkThreadToApplicationProposed;
+    const { threadId, toStatus, intent } = action.suggestedChange as LinkThreadToApplicationSuggested;
     if (toStatus) {
       if (!this.intentMapper.isValidForIntent(intent, toStatus)) {
         throw new BadRequestException(

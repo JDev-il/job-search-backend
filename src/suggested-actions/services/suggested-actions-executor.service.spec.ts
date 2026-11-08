@@ -1,14 +1,14 @@
 import { ApplicationStatus } from '../../applications/enums/application-status.enum';
 import { EmailIntent } from '../../emails/enums/email.enum';
-import { PendingActionType } from '../enums/pending-action.enum';
-import { PendingActionsExecutor } from './pending-actions-executor.service';
+import { SuggestedActionType } from '../enums/suggested-action.enum';
+import { SuggestedActionsExecutor } from './suggested-actions-executor.service';
 
 const autoCreate = (over: Record<string, unknown> = {}) => ({
   id: 1,
   userId: 3,
-  type: PendingActionType.AutoCreateApplication,
-  proposedChange: {
-    kind: PendingActionType.AutoCreateApplication,
+  type: SuggestedActionType.AutoCreateApplication,
+  suggestedChange: {
+    kind: SuggestedActionType.AutoCreateApplication,
     companyName: 'acme',
     status: ApplicationStatus.AWAITING_RESPONSE,
     intent: EmailIntent.CONFIRMATION,
@@ -18,16 +18,16 @@ const autoCreate = (over: Record<string, unknown> = {}) => ({
   evidence: {},
 }) as any;
 
-describe('PendingActionsExecutor: AUTO_CREATE_APPLICATION', () => {
+describe('SuggestedActionsExecutor: AUTO_CREATE_APPLICATION', () => {
   let jobSearchService: { adoptExisting: jest.Mock; createAutoApplication: jest.Mock };
-  let executor: PendingActionsExecutor;
+  let executor: SuggestedActionsExecutor;
 
   beforeEach(() => {
     jobSearchService = {
       adoptExisting: jest.fn().mockResolvedValue(null),
       createAutoApplication: jest.fn().mockResolvedValue({ jobId: 99 }),
     };
-    executor = new PendingActionsExecutor(
+    executor = new SuggestedActionsExecutor(
       jobSearchService as any,
       { isValidForIntent: jest.fn().mockReturnValue(true) } as any,
     );
@@ -52,7 +52,7 @@ describe('PendingActionsExecutor: AUTO_CREATE_APPLICATION', () => {
 
   it('still refuses a status that is no longer valid for the intent', async () => {
     const mapper = { isValidForIntent: jest.fn().mockReturnValue(false) };
-    executor = new PendingActionsExecutor(jobSearchService as any, mapper as any);
+    executor = new SuggestedActionsExecutor(jobSearchService as any, mapper as any);
 
     await expect(executor.execute(autoCreate(), {})).rejects.toThrow('no longer valid');
 

@@ -9,15 +9,15 @@ import {
 } from 'typeorm';
 import { JobSearchEntity } from '../../job-search/entities/job-search.entity';
 import { UserEntity } from '../../users/entities/user.entity';
-import { PendingActionResolution, PendingActionType } from '../enums/pending-action.enum';
+import { SuggestedActionResolution, SuggestedActionType } from '../enums/suggested-action.enum';
 import {
-  PendingActionEvidence,
-  PendingActionProposedChange,
-} from '../interfaces/pending-action.interface';
+  SuggestedActionEvidence,
+  SuggestedChange,
+} from '../interfaces/suggested-action.interface';
 
 @Entity({ name: 'pending_actions', schema: 'public' })
 @Index('uq_pending_action_user_message', ['userId', 'gmailMessageId'], { unique: true })
-export class PendingActionEntity {
+export class SuggestedActionEntity {
   @PrimaryGeneratedColumn({ name: 'id' })
   id: number;
 
@@ -30,15 +30,15 @@ export class PendingActionEntity {
   @Column({
     name: 'type',
     type: 'enum',
-    enum: PendingActionType,
+    enum: SuggestedActionType,
   })
-  type: PendingActionType;
+  type: SuggestedActionType;
 
   @Column({ name: 'evidence', type: 'jsonb' })
-  evidence: PendingActionEvidence;
+  evidence: SuggestedActionEvidence;
 
   @Column({ name: 'proposed_change', type: 'jsonb' })
-  proposedChange: PendingActionProposedChange;
+  suggestedChange: SuggestedChange;
 
   @Column({ name: 'question', type: 'text' })
   question: string;
@@ -46,10 +46,10 @@ export class PendingActionEntity {
   @Column({
     name: 'resolution',
     type: 'enum',
-    enum: PendingActionResolution,
-    default: PendingActionResolution.PENDING,
+    enum: SuggestedActionResolution,
+    default: SuggestedActionResolution.PENDING,
   })
-  resolution: PendingActionResolution;
+  resolution: SuggestedActionResolution;
 
   @Column({ name: 'gmail_message_id' })
   gmailMessageId: string;

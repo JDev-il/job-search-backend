@@ -4,7 +4,7 @@ import { ConfigModule, ConfigService } from '@nestjs/config';
 import { JwtModule } from '@nestjs/jwt';
 import { EmailModule } from '../emails/email-intelligence.module';
 import { JobSearchModule } from '../job-search/job-search.module';
-import { PendingActionsModule } from '../pending-actions/pending-actions.module';
+import { SuggestedActionsModule } from '../suggested-actions/suggested-actions.module';
 import { UsersModule } from '../users/users.module';
 import { GmailHelperService } from './services/gmail-helper.service';
 import { GmailAuthController } from './controllers/gmail-auth.controller';
@@ -30,7 +30,7 @@ import { GmailWatchService } from './services/gmail-watch.service';
     UsersModule,
     EmailModule,
     JobSearchModule,
-    PendingActionsModule,
+    SuggestedActionsModule,
   ],
   controllers: [GmailAuthController, GmailWebhookController],
   providers: [GmailAuthService, GmailApiService, GmailWatchService, GmailProcessingService, GmailCatchUpService, GmailHelperService],
