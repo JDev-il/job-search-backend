@@ -12,7 +12,7 @@ describe('GmailProcessingService.processNotification', () => {
       updateGmailHistoryId: jest.fn().mockResolvedValue(undefined),
     };
     const gmailApiService = {
-      getNewMessageIds: jest.fn().mockResolvedValue(['m1']),
+      readHistory: jest.fn().mockResolvedValue({ messageIds: ['m1'] }),
       fetchMessage: jest.fn().mockResolvedValue({
         messageId: 'm1',
         threadId: 't1',
@@ -52,12 +52,12 @@ describe('GmailProcessingService.processNotification', () => {
 });
 
 describe('GmailProcessingService.processNotification: stale history cursor', () => {
-  const build = (getNewMessageIds: jest.Mock) => {
+  const build = (readHistory: jest.Mock) => {
     const userService = {
       findByGmailEmail: jest.fn().mockResolvedValue({ userId: 3, gmailHistoryId: '100' }),
       updateGmailHistoryId: jest.fn().mockResolvedValue(undefined),
     };
-    const gmailApiService = { getNewMessageIds, fetchMessage: jest.fn() };
+    const gmailApiService = { readHistory, fetchMessage: jest.fn() };
     const service = new GmailProcessingService(
       userService as any,
       gmailApiService as any,
@@ -91,22 +91,66 @@ describe('GmailProcessingService.processNotification: stale history cursor', () 
   });
 });
 
+describe('GmailProcessingService.processNotification: where the cursor lands', () => {
+  const build = (read: { messageIds: string[]; readToHistoryId?: string }) => {
+    const userService = {
+      findByGmailEmail: jest.fn().mockResolvedValue({ userId: 3, gmailHistoryId: '100' }),
+      updateGmailHistoryId: jest.fn().mockResolvedValue(undefined),
+    };
+    const gmailApiService = { readHistory: jest.fn().mockResolvedValue(read), fetchMessage: jest.fn() };
+    const service = new GmailProcessingService(
+      userService as any,
+      gmailApiService as any,
+      { classify: jest.fn() } as any,
+      {} as any,
+      {} as any,
+    );
+    jest.spyOn((service as any).logger, 'log').mockImplementation(() => undefined);
+    return { service, userService };
+  };
+
+  it('moves the cursor to where the read reached, so mail that landed before the read is not read again', async () => {
+    const { service, userService } = build({ messageIds: [], readToHistoryId: '260' });
+
+    await service.processNotification('me@gmail.com', '200'); // the push announced 200, the read reached 260
+
+    expect(userService.updateGmailHistoryId).toHaveBeenCalledTimes(1);
+    expect(userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '260');
+  });
+
+  it('does not let an announced id that is ahead of what Gmail returned skip the mail in between', async () => {
+    const { service, userService } = build({ messageIds: [], readToHistoryId: '150' });
+
+    await service.processNotification('me@gmail.com', '900');
+
+    expect(userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '150');
+  });
+
+  it('falls back to the announced id when Gmail gave no read position', async () => {
+    const { service, userService } = build({ messageIds: [] });
+
+    await service.processNotification('me@gmail.com', '200');
+
+    expect(userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200');
+  });
+});
+
 describe('GmailProcessingService.processNotification: overlapping notifications', () => {
-  /** getNewMessageIds that stays pending until released, so a pass can be held "in flight". */
+  /** readHistory that stays pending until released, so a pass can be held "in flight". */
   const gate = () => {
     let release!: () => void;
-    const promise = new Promise<string[]>((resolve) => { release = () => resolve([]); });
+    const promise = new Promise<{ messageIds: string[] }>((resolve) => { release = () => resolve({ messageIds: [] }); });
     return { promise, release };
   };
 
-  const build = (getNewMessageIds: jest.Mock) => {
+  const build = (readHistory: jest.Mock) => {
     const userService = {
       findByGmailEmail: jest.fn().mockImplementation(async (email: string) => ({ userId: email === 'a@gmail.com' ? 1 : 2, gmailHistoryId: '100' })),
       updateGmailHistoryId: jest.fn().mockResolvedValue(undefined),
     };
     const service = new GmailProcessingService(
       userService as any,
-      { getNewMessageIds, fetchMessage: jest.fn() } as any,
+      { readHistory, fetchMessage: jest.fn() } as any,
       { classify: jest.fn() } as any,
       {} as any,
       {} as any,
@@ -118,36 +162,36 @@ describe('GmailProcessingService.processNotification: overlapping notifications'
 
   it('folds a burst of notifications for one mailbox into a single follow-up pass instead of re-reading the same range for each', async () => {
     const first = gate();
-    const getNewMessageIds = jest.fn()
+    const readHistory = jest.fn()
       .mockReturnValueOnce(first.promise)
-      .mockResolvedValue([]);
-    const { service, userService } = build(getNewMessageIds);
+      .mockResolvedValue({ messageIds: [] });
+    const { service, userService } = build(readHistory);
 
     const running = service.processNotification('a@gmail.com', '200');
     await Promise.resolve();
     await service.processNotification('a@gmail.com', '300'); // returns at once, a pass is running
     await service.processNotification('a@gmail.com', '400');
-    expect(getNewMessageIds).toHaveBeenCalledTimes(1);
+    expect(readHistory).toHaveBeenCalledTimes(1);
 
     first.release();
     await running;
 
-    expect(getNewMessageIds).toHaveBeenCalledTimes(2); // not 3
+    expect(readHistory).toHaveBeenCalledTimes(2); // not 3
     expect(userService.updateGmailHistoryId).toHaveBeenLastCalledWith(1, '400'); // the follow-up carried the latest id
   });
 
   it('does not make one mailbox wait for another', async () => {
     const first = gate();
-    const getNewMessageIds = jest.fn()
+    const readHistory = jest.fn()
       .mockReturnValueOnce(first.promise)
-      .mockResolvedValue([]);
-    const { service, userService } = build(getNewMessageIds);
+      .mockResolvedValue({ messageIds: [] });
+    const { service, userService } = build(readHistory);
 
     const running = service.processNotification('a@gmail.com', '200');
     await Promise.resolve();
     await service.processNotification('b@gmail.com', '250'); // different mailbox: runs now
 
-    expect(getNewMessageIds).toHaveBeenCalledTimes(2);
+    expect(readHistory).toHaveBeenCalledTimes(2);
     expect(userService.updateGmailHistoryId).toHaveBeenCalledWith(2, '250');
 
     first.release();
@@ -155,10 +199,10 @@ describe('GmailProcessingService.processNotification: overlapping notifications'
   });
 
   it('lets the next notification run after a failed pass', async () => {
-    const getNewMessageIds = jest.fn()
+    const readHistory = jest.fn()
       .mockRejectedValueOnce(new Error('socket hang up'))
-      .mockResolvedValue([]);
-    const { service, userService } = build(getNewMessageIds);
+      .mockResolvedValue({ messageIds: [] });
+    const { service, userService } = build(readHistory);
 
     await expect(service.processNotification('a@gmail.com', '200')).rejects.toThrow('socket hang up');
     await service.processNotification('a@gmail.com', '300');
@@ -182,7 +226,7 @@ describe('GmailProcessingService: message handling policy', () => {
       updateGmailHistoryId: jest.fn().mockResolvedValue(undefined),
     };
     const gmailApiService = {
-      getNewMessageIds: jest.fn().mockResolvedValue(over.ids ?? ['m1']),
+      readHistory: jest.fn().mockResolvedValue({ messageIds: over.ids ?? ['m1'] }),
       fetchMessage: over.fetchMessage ?? jest.fn().mockImplementation(async (_u: number, id: string) => email(id)),
       listRecentMessageIds: jest.fn().mockResolvedValue(over.ids ?? ['m1']),
     };
@@ -423,14 +467,14 @@ describe('GmailProcessingService: message handling policy', () => {
 
   describe('stale pass', () => {
     it('lets a new notification take over a pass stuck for too long, and the stuck pass cannot release the new pass\'s lock', async () => {
-      const gate = () => { let release!: () => void; const promise = new Promise<string[]>((r) => { release = () => r([]); }); return { promise, release }; };
+      const gate = () => { let release!: () => void; const promise = new Promise<{ messageIds: string[] }>((r) => { release = () => r({ messageIds: [] }); }); return { promise, release }; };
       const stuck = gate();
       const second = gate();
       const { service, gmailApiService } = build();
-      gmailApiService.getNewMessageIds
+      gmailApiService.readHistory
         .mockReturnValueOnce(stuck.promise)
         .mockReturnValueOnce(second.promise)
-        .mockResolvedValue([]);
+        .mockResolvedValue({ messageIds: [] });
       const now = jest.spyOn(Date, 'now');
       now.mockReturnValue(1_000_000);
 
@@ -439,23 +483,23 @@ describe('GmailProcessingService: message handling policy', () => {
       now.mockReturnValue(1_000_000 + 21 * 60_000);
       const takeover = service.processNotification('me@gmail.com', '300'); // would queue forever without takeover
       await Promise.resolve();
-      expect(gmailApiService.getNewMessageIds).toHaveBeenCalledTimes(2);
+      expect(gmailApiService.readHistory).toHaveBeenCalledTimes(2);
 
       stuck.release(); // the old pass finally ends...
       await firstPass;
       await service.processNotification('me@gmail.com', '400'); // ...but the takeover pass still owns the mailbox, so this queues
-      expect(gmailApiService.getNewMessageIds).toHaveBeenCalledTimes(2);
+      expect(gmailApiService.readHistory).toHaveBeenCalledTimes(2);
 
       second.release();
       await takeover;
-      expect(gmailApiService.getNewMessageIds).toHaveBeenCalledTimes(3); // the queued 400 ran as the follow-up
+      expect(gmailApiService.readHistory).toHaveBeenCalledTimes(3); // the queued 400 ran as the follow-up
       now.mockRestore();
     });
   });
 
   describe('catch-up pass (queueOnly)', () => {
     const open = { jobId: 9, companyName: 'Acme', status: ApplicationStatus.AWAITING_RESPONSE };
-    const gate = () => { let release!: () => void; const promise = new Promise<string[]>((r) => { release = () => r([]); }); return { promise, release }; };
+    const gate = () => { let release!: () => void; const promise = new Promise<{ messageIds: string[] }>((r) => { release = () => r({ messageIds: [] }); }); return { promise, release }; };
 
     it('only queues suggested actions, never edits the table, and still moves the cursor', async () => {
       const { service, userService, jobSearchService, suggestedActionsService } = build({
@@ -473,7 +517,7 @@ describe('GmailProcessingService: message handling policy', () => {
     it('has nothing to add to a pass that is already running: it neither starts another nor leaves a follow-up', async () => {
       const first = gate();
       const { service, gmailApiService } = build();
-      gmailApiService.getNewMessageIds.mockReturnValueOnce(first.promise).mockResolvedValue([]);
+      gmailApiService.readHistory.mockReturnValueOnce(first.promise).mockResolvedValue({ messageIds: [] });
 
       const running = service.processNotification('me@gmail.com', '200');
       await Promise.resolve();
@@ -481,7 +525,7 @@ describe('GmailProcessingService: message handling policy', () => {
       first.release();
       await running;
 
-      expect(gmailApiService.getNewMessageIds).toHaveBeenCalledTimes(1);
+      expect(gmailApiService.readHistory).toHaveBeenCalledTimes(1);
     });
 
     it('does not make a push that arrives meanwhile queue-only: its follow-up pass is live', async () => {
@@ -490,7 +534,7 @@ describe('GmailProcessingService: message handling policy', () => {
         linked: open,
         classify: jest.fn().mockResolvedValue(rules(ApplicationStatus.REJECTED)),
       });
-      gmailApiService.getNewMessageIds.mockReturnValueOnce(first.promise).mockResolvedValue(['m1']);
+      gmailApiService.readHistory.mockReturnValueOnce(first.promise).mockResolvedValue({ messageIds: ['m1'] });
 
       const catchUp = service.processNotification('me@gmail.com', '200', { queueOnly: true });
       await Promise.resolve();

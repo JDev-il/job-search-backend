@@ -6,6 +6,7 @@ import { ParsedEmail } from '../../emails/interfaces/email.interface';
 import { GMAIL_URLS } from '../constants/urls';
 import { GmailHistoryExpiredException } from '../exceptions/gmail-history-expired.exception';
 import {
+  GmailHistoryRead,
   GmailHistoryResponse,
   GmailMessageDetail,
   GmailMessageHeader,
@@ -45,10 +46,11 @@ export class GmailApiService {
     );
   }
 
-  async getNewMessageIds(userId: number, startHistoryId: string): Promise<string[]> {
+  async readHistory(userId: number, startHistoryId: string): Promise<GmailHistoryRead> {
     const token = await this.gmailAuthService.getValidToken(userId);
     const messageIds = new Set<string>();
     let pageToken: string | undefined;
+    let readToHistoryId: string | undefined;
 
     try {
       // history.list is paginated; stopping at the first page would drop the
@@ -62,6 +64,8 @@ export class GmailApiService {
         for (const record of response.data.history ?? []) {
           for (const added of record.messagesAdded ?? []) messageIds.add(added.message.id);
         }
+        // Each page reports the mailbox's current id; the last one covers every page read.
+        readToHistoryId = response.data.historyId ?? readToHistoryId;
         pageToken = response.data.nextPageToken;
       } while (pageToken);
     } catch (err) {
@@ -72,7 +76,7 @@ export class GmailApiService {
     }
 
     this.logger.debug(`History API returned ${messageIds.size} new message(s) for user ${userId}`);
-    return [...messageIds];
+    return { messageIds: [...messageIds], readToHistoryId };
   }
 
   async listUnreadMessageIds(userId: number): Promise<string[]> {

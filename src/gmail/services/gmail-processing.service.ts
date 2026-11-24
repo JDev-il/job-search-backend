@@ -16,6 +16,7 @@ import { UserService } from '../../users/users.service';
 import { ATS_DOMAINS, JOB_BOARD_DOMAINS } from '../constants/gmail-data';
 import { GmailHistoryExpiredException } from '../exceptions/gmail-history-expired.exception';
 import { GmailReconnectRequiredException } from '../exceptions/gmail-reconnect-required.exception';
+import { GmailHistoryRead } from '../interfaces/gmail.interface';
 import { extractCompanyName } from '../utils/company-name';
 import { GmailApiService } from './gmail-api.service';
 
@@ -115,9 +116,9 @@ export class GmailProcessingService {
       return;
     }
 
-    let messageIds: string[];
+    let read: GmailHistoryRead;
     try {
-      messageIds = await this.gmailApiService.getNewMessageIds(user.userId, user.gmailHistoryId);
+      read = await this.gmailApiService.readHistory(user.userId, user.gmailHistoryId);
     } catch (err) {
       if (!(err instanceof GmailHistoryExpiredException)) throw err;
       // Gmail dropped the history for this cursor, so the mail in between can't
@@ -129,11 +130,15 @@ export class GmailProcessingService {
       await this.userService.updateGmailHistoryId(user.userId, newHistoryId);
       return;
     }
-    this.logger.log(`Processing ${messageIds.length} new message(s) for user ${user.userId}`);
+    this.logger.log(`Processing ${read.messageIds.length} new message(s) for user ${user.userId}`);
 
-    await this.processMessages(user.userId, messageIds, options);
+    await this.processMessages(user.userId, read.messageIds, options);
 
-    await this.userService.updateGmailHistoryId(user.userId, newHistoryId);
+    // The cursor goes to where the read reached, not to the id the push announced:
+    // mail that landed before the read is then not read again, and an announced id
+    // ahead of what Gmail returned can no longer skip mail. Without a read position
+    // (Gmail omitted it) the announced id is used, as before.
+    await this.userService.updateGmailHistoryId(user.userId, read.readToHistoryId ?? newHistoryId);
   }
 
   /**

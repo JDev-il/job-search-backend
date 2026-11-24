@@ -67,6 +67,18 @@ export interface GmailHistoryResponse {
   nextPageToken?: string;
 }
 
+/** What one history read returned: the new messages, and how far the read reached. */
+export interface GmailHistoryRead {
+  messageIds: string[];
+  /**
+   * The mailbox's own history id as of the last page read. Everything up to it was
+   * covered by this read, so it is where the cursor may move to (not the id a push
+   * announced, which can be behind it or, rarely, ahead of what Gmail returns).
+   * Absent only if Gmail left it out of the response.
+   */
+  readToHistoryId?: string;
+}
+
 // users.getProfile: `historyId` is the mailbox's current history id
 export interface GmailProfileResponse {
   emailAddress: string;
