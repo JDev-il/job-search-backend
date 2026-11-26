@@ -2,6 +2,29 @@ import { ApplicationStatus } from '../../applications/enums/application-status.e
 import { GmailHistoryExpiredException } from '../exceptions/gmail-history-expired.exception';
 import { GmailProcessingService } from './gmail-processing.service';
 
+type StoredState = { outcome: string; attempts: number; updatedAt: Date };
+
+/**
+ * An in-memory stand-in for the outcome record. `seed` is what earlier passes
+ * left behind (by Gmail message id); `recorded` is what this run wrote.
+ */
+const fakeOutcomes = (seed: Record<string, StoredState> = {}) => {
+  const states = new Map<string, StoredState>(Object.entries(seed));
+  const recorded: Array<{ userId: number; messageId: string; passId: number | null; attempts: number; result: any }> = [];
+  return {
+    states,
+    recorded,
+    openPass: jest.fn().mockResolvedValue(77),
+    closePass: jest.fn().mockResolvedValue(undefined),
+    statesFor: jest.fn().mockImplementation(async (_userId: number, ids: string[]) =>
+      new Map(ids.filter((id) => states.has(id)).map((id) => [id, states.get(id)!] as const))),
+    record: jest.fn().mockImplementation(async (input: any) => {
+      recorded.push(input);
+      states.set(input.messageId, { outcome: input.result.outcome, attempts: input.attempts, updatedAt: new Date() });
+    }),
+  };
+};
+
 describe('GmailProcessingService.processNotification', () => {
   const SUBJECT = 'Your interview with Acme';
   const BODY = 'Hi Jonathan, we would like to invite you to a final round on Tuesday.';
@@ -30,6 +53,7 @@ describe('GmailProcessingService.processNotification', () => {
       classificationService as any,
       {} as any,
       {} as any,
+      fakeOutcomes() as any,
     );
 
     const logged: string[] = [];
@@ -64,6 +88,7 @@ describe('GmailProcessingService.processNotification: stale history cursor', () 
       { classify: jest.fn() } as any,
       {} as any,
       {} as any,
+      fakeOutcomes() as any,
     );
     const warn = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined);
     return { service, userService, gmailApiService, warn };
@@ -104,6 +129,7 @@ describe('GmailProcessingService.processNotification: where the cursor lands', (
       { classify: jest.fn() } as any,
       {} as any,
       {} as any,
+      fakeOutcomes() as any,
     );
     jest.spyOn((service as any).logger, 'log').mockImplementation(() => undefined);
     return { service, userService };
@@ -154,6 +180,7 @@ describe('GmailProcessingService.processNotification: overlapping notifications'
       { classify: jest.fn() } as any,
       {} as any,
       {} as any,
+      fakeOutcomes() as any,
     );
     jest.spyOn((service as any).logger, 'log').mockImplementation(() => undefined);
     jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined);
@@ -220,7 +247,8 @@ describe('GmailProcessingService: message handling policy', () => {
   const rules = (suggestedStatus = 'Rejected') => ({ intent: 'rejection', confidence: 0.9, source: 'rules', suggestedStatus });
   const llm = (suggestedStatus = 'Rejected') => ({ intent: 'rejection', confidence: 0.6, source: 'llm', suggestedStatus });
 
-  const build = (over: { ids?: string[]; fetchMessage?: jest.Mock; classify?: jest.Mock; linked?: any; existing?: any } = {}) => {
+  const build = (over: { ids?: string[]; fetchMessage?: jest.Mock; classify?: jest.Mock; linked?: any; existing?: any; states?: Record<string, StoredState>; createResult?: any } = {}) => {
+    const outcomes = fakeOutcomes(over.states);
     const userService = {
       findByGmailEmail: jest.fn().mockResolvedValue({ userId: 3, gmailHistoryId: '100' }),
       updateGmailHistoryId: jest.fn().mockResolvedValue(undefined),
@@ -234,16 +262,18 @@ describe('GmailProcessingService: message handling policy', () => {
     const jobSearchService = {
       findByThreadId: jest.fn().mockResolvedValue(over.linked ?? null),
       findMatchingApplication: jest.fn().mockResolvedValue(over.existing ?? null),
+      findLinkCandidates: jest.fn().mockResolvedValue([]),
       setStatus: jest.fn().mockResolvedValue(undefined),
     };
-    const suggestedActionsService = { create: jest.fn().mockResolvedValue({}) };
+    const suggestedActionsService = { create: jest.fn().mockResolvedValue('createResult' in over ? over.createResult : { id: 41 }) };
     const service = new GmailProcessingService(
       userService as any, gmailApiService as any, classificationService as any, jobSearchService as any, suggestedActionsService as any,
+      outcomes as any,
     );
     for (const level of ['log', 'debug', 'warn', 'error'] as const) {
       jest.spyOn((service as any).logger, level).mockImplementation(() => undefined);
     }
-    return { service, userService, gmailApiService, classificationService, jobSearchService, suggestedActionsService };
+    return { service, userService, gmailApiService, classificationService, jobSearchService, suggestedActionsService, outcomes };
   };
 
   describe('which mail may reach the model', () => {
@@ -337,25 +367,293 @@ describe('GmailProcessingService: message handling policy', () => {
       expect(userService.updateGmailHistoryId).not.toHaveBeenCalled();
     });
 
-    it('skips a message that fails for its own reasons and carries on, so one bad message cannot block the mailbox', async () => {
+    it('keeps going past a message that fails for its own reasons, but holds the cursor while that message is still due another try', async () => {
       const fetchMessage = jest.fn()
         .mockRejectedValueOnce(http(500))
         .mockResolvedValueOnce(email('m2'));
-      const { service, userService, classificationService } = build({ ids: ['m1', 'm2'], fetchMessage });
+      const { service, userService, classificationService, outcomes } = build({ ids: ['m1', 'm2'], fetchMessage });
 
       await service.processNotification('me@gmail.com', '200');
 
-      expect(classificationService.classify).toHaveBeenCalledTimes(1); // m2
-      expect(userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200');
+      expect(classificationService.classify).toHaveBeenCalledTimes(1); // m2 was still processed
+      expect(userService.updateGmailHistoryId).not.toHaveBeenCalled();
+      expect(outcomes.recorded.map((r) => [r.messageId, r.result.outcome, r.attempts])).toEqual([
+        ['m1', 'failed', 1],
+        ['m2', 'no-action', 1],
+      ]);
     });
 
-    it('says plainly in the log when a message is skipped', async () => {
-      const { service } = build({ fetchMessage: jest.fn().mockRejectedValue(http(404)) });
+    it('says plainly in the log when a message failed and will be tried again', async () => {
+      const { service } = build({ fetchMessage: jest.fn().mockRejectedValue(http(500)) });
       const error = jest.spyOn((service as any).logger, 'error');
 
       await service.processNotification('me@gmail.com', '200');
 
-      expect(error).toHaveBeenCalledWith(expect.stringMatching(/m1.*skipped/s));
+      expect(error).toHaveBeenCalledWith(expect.stringMatching(/m1.*will retry \(attempt 1 of 3\)/s));
+    });
+  });
+
+  describe('the outcome record', () => {
+    const minutesAgo = (m: number) => new Date(Date.now() - m * 60_000);
+    const run = (b: { service: any }, options: { queueOnly?: boolean } = {}) =>
+      b.service.processNotification('me@gmail.com', '200', options);
+    const open = { jobId: 7, companyName: 'Acme', status: ApplicationStatus.AWAITING_RESPONSE };
+
+    describe('what is written for each message', () => {
+      it('records an auto-applied change as applied, with what the classifier said', async () => {
+        const b = build({ existing: open });
+        await run(b);
+
+        expect(b.outcomes.recorded).toEqual([
+          expect.objectContaining({
+            userId: 3, messageId: 'm1', passId: 77, attempts: 1,
+            result: { outcome: 'applied', intent: 'rejection', confidence: 0.9, source: 'rules', escalationReason: undefined, escalationOutcome: undefined },
+          }),
+        ]);
+      });
+
+      it('records a queued suggestion as suggested, with the id of the suggested action', async () => {
+        const b = build({ existing: open, classify: jest.fn().mockResolvedValue(llm()) });
+        await run(b);
+
+        expect(b.outcomes.recorded[0].result).toMatchObject({ outcome: 'suggested', suggestedActionId: 41, source: 'llm' });
+      });
+
+      it('still records suggested when the suggested action already existed (a duplicate)', async () => {
+        const b = build({ existing: open, classify: jest.fn().mockResolvedValue(llm()), createResult: null });
+        await run(b);
+
+        expect(b.outcomes.recorded[0].result).toMatchObject({ outcome: 'suggested', reason: 'already-suggested' });
+        expect(b.outcomes.recorded[0].result.suggestedActionId).toBeUndefined();
+      });
+
+      it('records why the classifier did not settle the mail', async () => {
+        const classify = jest.fn().mockResolvedValue({ ...llm(), escalation: { reason: 'no-signal', outcome: 'model-answered' } });
+        const b = build({ existing: open, classify });
+        await run(b);
+
+        expect(b.outcomes.recorded[0].result).toMatchObject({ escalationReason: 'no-signal', escalationOutcome: 'model-answered' });
+      });
+
+      it.each([
+        ['an application that is already closed', { existing: { ...open, status: ApplicationStatus.DECIDED_TO_PASS } }, 'job-closed'],
+        ['an application that already has the suggested status', { existing: open, classify: jest.fn().mockResolvedValue(rules(ApplicationStatus.AWAITING_RESPONSE)) }, 'already-status'],
+        ['mail whose intent maps to no status', { classify: jest.fn().mockResolvedValue({ intent: 'newsletter', confidence: 0.8, source: 'rules' }) }, 'no-status'],
+        ['mail with no sender domain', { fetchMessage: jest.fn().mockResolvedValue(email('m1', { senderDomain: undefined })) }, 'no-sender-domain'],
+        ['mail with no application and no candidate to link', {}, 'no-candidates'],
+      ])('records %s as no-action, with the reason', async (_label, over, reason) => {
+        const b = build(over as any);
+        await run(b);
+
+        expect(b.outcomes.recorded[0].result).toMatchObject({ outcome: 'no-action', reason });
+      });
+
+      it('stores ids, labels and numbers only: never the subject or the body', async () => {
+        const SUBJECT = 'Your interview with Acme';
+        const BODY = 'Hi Jonathan, we would like to invite you to a final round on Tuesday.';
+        const b = build({ existing: open, fetchMessage: jest.fn().mockResolvedValue(email('m1', { subject: SUBJECT, bodyText: BODY })) });
+        await run(b);
+
+        const everything = JSON.stringify([b.outcomes.recorded, b.outcomes.openPass.mock.calls, b.outcomes.closePass.mock.calls]);
+        expect(everything).not.toContain(SUBJECT);
+        expect(everything).not.toContain('Jonathan');
+        expect(everything).not.toContain('Tuesday');
+      });
+    });
+
+    describe('mail an earlier pass already dealt with', () => {
+      it('does not fetch or classify a message that already has a final outcome, and counts it as skipped', async () => {
+        const b = build({ ids: ['m1', 'm2'], states: { m1: { outcome: 'suggested', attempts: 1, updatedAt: minutesAgo(60) } } });
+        await run(b);
+
+        expect(b.gmailApiService.fetchMessage).toHaveBeenCalledTimes(1);
+        expect(b.gmailApiService.fetchMessage).toHaveBeenCalledWith(3, 'm2');
+        expect(b.outcomes.closePass).toHaveBeenCalledWith(77, expect.objectContaining({ status: 'complete', skippedCount: 1 }));
+        expect(b.userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200');
+      });
+
+      it('asks for the stored outcomes of the whole batch in one query', async () => {
+        const b = build({ ids: ['m1', 'm2', 'm3'] });
+        await run(b);
+
+        expect(b.outcomes.statesFor).toHaveBeenCalledTimes(1);
+        expect(b.outcomes.statesFor).toHaveBeenCalledWith(3, ['m1', 'm2', 'm3']);
+      });
+
+      it('applies the same rule to a backfill, so recent mail already handled is not fetched again', async () => {
+        const b = build({ ids: ['m1', 'm2'], states: { m2: { outcome: 'no-action', attempts: 1, updatedAt: minutesAgo(60) } } });
+        await b.service.backfillRecent(3);
+
+        expect(b.gmailApiService.fetchMessage).toHaveBeenCalledTimes(1);
+        expect(b.gmailApiService.fetchMessage).toHaveBeenCalledWith(3, 'm1');
+      });
+    });
+
+    describe('a message that fails', () => {
+      const failing = (states: Record<string, StoredState>) =>
+        build({ states, fetchMessage: jest.fn().mockRejectedValue(http(500)) });
+
+      it('is recorded as failed with a short reason, and holds the cursor', async () => {
+        const b = failing({});
+        await run(b);
+
+        expect(b.outcomes.recorded[0]).toMatchObject({ messageId: 'm1', attempts: 1, result: { outcome: 'failed', reason: 'fetch-failed:500' } });
+        expect(b.userService.updateGmailHistoryId).not.toHaveBeenCalled();
+        expect(b.outcomes.closePass).toHaveBeenCalledWith(77, expect.objectContaining({ status: 'partial', committedCursor: undefined }));
+      });
+
+      it('names the stage that failed, so a classifier fault is told from a fetch fault', async () => {
+        const b = build({ classify: jest.fn().mockRejectedValue(new Error('boom')) });
+        await run(b);
+
+        expect(b.outcomes.recorded[0].result).toMatchObject({ outcome: 'failed', reason: 'classify-failed' });
+      });
+
+      it('is not fetched again before the retry delay, and still holds the cursor', async () => {
+        const b = failing({ m1: { outcome: 'failed', attempts: 1, updatedAt: minutesAgo(1) } });
+        await run(b);
+
+        expect(b.gmailApiService.fetchMessage).not.toHaveBeenCalled();
+        expect(b.outcomes.recorded).toEqual([]);
+        expect(b.userService.updateGmailHistoryId).not.toHaveBeenCalled();
+      });
+
+      it('is tried again once the retry delay has passed, and the cursor moves when the retry succeeds', async () => {
+        const b = build({ states: { m1: { outcome: 'failed', attempts: 1, updatedAt: minutesAgo(10) } } });
+        await run(b);
+
+        expect(b.gmailApiService.fetchMessage).toHaveBeenCalledTimes(1);
+        expect(b.outcomes.recorded[0]).toMatchObject({ attempts: 2, result: { outcome: 'no-action' } });
+        expect(b.userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200');
+      });
+
+      it('is stored as unverified on its third failure, with the reason kept: the cursor moves on, and the log says so', async () => {
+        const b = failing({ m1: { outcome: 'failed', attempts: 2, updatedAt: minutesAgo(10) } });
+        const error = jest.spyOn((b.service as any).logger, 'error');
+        await run(b);
+
+        expect(b.outcomes.recorded[0]).toMatchObject({ attempts: 3, result: { outcome: 'unverified', reason: 'fetch-failed:500' } });
+        expect(error).toHaveBeenCalledWith(expect.stringMatching(/m1.*unverified after 3 attempts/s));
+        expect(b.userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200');
+      });
+
+      it('is still `failed`, not unverified, on the attempts before the last', async () => {
+        const b = failing({ m1: { outcome: 'failed', attempts: 1, updatedAt: minutesAgo(10) } });
+        await run(b);
+
+        expect(b.outcomes.recorded[0]).toMatchObject({ attempts: 2, result: { outcome: 'failed' } });
+      });
+
+      it('is left alone once unverified: not fetched, and it no longer holds the cursor', async () => {
+        const b = failing({ m1: { outcome: 'unverified', attempts: 3, updatedAt: minutesAgo(600) } });
+        await run(b);
+
+        expect(b.gmailApiService.fetchMessage).not.toHaveBeenCalled();
+        expect(b.userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200');
+        expect(b.outcomes.closePass).toHaveBeenCalledWith(77, expect.objectContaining({ status: 'complete', skippedCount: 1 }));
+      });
+
+      it('also leaves alone a `failed` row that already sits at the attempt cap (a guard: processing no longer writes one)', async () => {
+        const b = failing({ m1: { outcome: 'failed', attempts: 3, updatedAt: minutesAgo(600) } });
+        await run(b);
+
+        expect(b.gmailApiService.fetchMessage).not.toHaveBeenCalled();
+        expect(b.userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200');
+        expect(b.outcomes.closePass).toHaveBeenCalledWith(77, expect.objectContaining({ status: 'complete', skippedCount: 1 }));
+      });
+
+      it('does not hold the cursor for a message Gmail no longer has (404): it is settled, not failed', async () => {
+        const b = build({ fetchMessage: jest.fn().mockRejectedValue(http(404)) });
+        const error = jest.spyOn((b.service as any).logger, 'error');
+        await run(b);
+
+        expect(b.outcomes.recorded[0].result).toEqual({ outcome: 'no-action', reason: 'message-gone' });
+        expect(error).not.toHaveBeenCalled();
+        expect(b.userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200');
+      });
+
+      it('does not count a rate limit as an attempt: nothing is recorded for that message and the pass is closed as failed', async () => {
+        const b = build({ ids: ['m1', 'm2'], fetchMessage: jest.fn().mockRejectedValue(http(429)) });
+
+        await expect(run(b)).rejects.toMatchObject({ response: { status: 429 } });
+
+        expect(b.outcomes.recorded).toEqual([]);
+        expect(b.outcomes.closePass).toHaveBeenCalledWith(77, expect.objectContaining({ status: 'failed' }));
+        expect(b.userService.updateGmailHistoryId).not.toHaveBeenCalled();
+      });
+
+      it('keeps the count of messages it skipped when the pass fails halfway', async () => {
+        const b = build({
+          ids: ['m1', 'm2', 'm3'],
+          states: { m1: { outcome: 'no-action', attempts: 1, updatedAt: minutesAgo(600) } },
+          fetchMessage: jest.fn().mockRejectedValue(http(429)),
+        });
+
+        await expect(run(b)).rejects.toMatchObject({ response: { status: 429 } });
+
+        expect(b.outcomes.closePass).toHaveBeenCalledWith(77, expect.objectContaining({ status: 'failed', skippedCount: 1 }));
+      });
+    });
+
+    describe('the record of the pass itself', () => {
+      it('opens a pass for a push with where it started and what was announced, and closes it complete with the cursor it stored', async () => {
+        const b = build({ ids: ['m1', 'm2'] });
+        await run(b);
+
+        expect(b.outcomes.openPass).toHaveBeenCalledWith({
+          userId: 3, triggeredBy: 'push', cursorBefore: '100', announcedHistoryId: '200', messageCount: 2,
+        });
+        expect(b.outcomes.closePass).toHaveBeenCalledWith(77, { status: 'complete', readToHistoryId: undefined, committedCursor: '200', skippedCount: 0 });
+      });
+
+      it('tags a catch-up pass as such', async () => {
+        const b = build();
+        await run(b, { queueOnly: true });
+
+        expect(b.outcomes.openPass).toHaveBeenCalledWith(expect.objectContaining({ triggeredBy: 'catch-up' }));
+      });
+
+      it('tags a backfill as such, with no cursor to speak of', async () => {
+        const b = build({ ids: ['m1'] });
+        await b.service.backfillRecent(3);
+
+        expect(b.outcomes.openPass).toHaveBeenCalledWith({ userId: 3, triggeredBy: 'backfill', messageCount: 1 });
+        expect(b.outcomes.closePass).toHaveBeenCalledWith(77, { status: 'complete', skippedCount: 0 });
+      });
+
+      it('records nothing for a read that found no mail, and still moves the cursor', async () => {
+        const b = build({ ids: [] });
+        await run(b);
+
+        expect(b.outcomes.openPass).not.toHaveBeenCalled();
+        expect(b.userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200');
+      });
+
+      it('closes the pass as failed and keeps the cursor when the cursor write itself fails', async () => {
+        const b = build();
+        b.userService.updateGmailHistoryId.mockRejectedValue(new Error('db down'));
+
+        await expect(run(b)).rejects.toThrow('db down');
+
+        expect(b.outcomes.closePass).toHaveBeenCalledWith(77, expect.objectContaining({ status: 'failed' }));
+      });
+
+      it('treats a failure to write an outcome as a failure of the pass, not of the message: the cursor stays', async () => {
+        const b = build();
+        b.outcomes.record.mockRejectedValue(new Error('db down'));
+
+        await expect(run(b)).rejects.toThrow('db down');
+
+        expect(b.userService.updateGmailHistoryId).not.toHaveBeenCalled();
+        expect(b.outcomes.closePass).toHaveBeenCalledWith(77, expect.objectContaining({ status: 'failed' }));
+      });
+
+      it('lets the original error through even when closing the pass record fails too', async () => {
+        const b = build({ fetchMessage: jest.fn().mockRejectedValue(http(429)) });
+        b.outcomes.closePass.mockRejectedValue(new Error('db down'));
+
+        await expect(run(b)).rejects.toMatchObject({ response: { status: 429 } });
+      });
     });
   });
 
