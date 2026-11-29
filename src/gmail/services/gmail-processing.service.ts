@@ -13,15 +13,17 @@ import {
 } from '../../suggested-actions/interfaces/suggested-action.interface';
 import { SuggestedActionsService } from '../../suggested-actions/services/suggested-actions.service';
 import { UserService } from '../../users/users.service';
-import { ATS_DOMAINS, JOB_BOARD_DOMAINS } from '../constants/gmail-data';
 import { GmailHistoryExpiredException } from '../exceptions/gmail-history-expired.exception';
 import { GmailReconnectRequiredException } from '../exceptions/gmail-reconnect-required.exception';
 import { MessageOutcome } from '../interfaces/gmail-outcome.interface';
 import { GmailHistoryRead } from '../interfaces/gmail.interface';
+import { SenderEntry } from '../interfaces/sender-registry.interface';
 import { extractCompanyName } from '../utils/company-name';
 import { dispositionOf, MAX_MESSAGE_ATTEMPTS } from '../utils/message-state';
+import { hasNonLatinScript } from '../utils/script-hint';
 import { GmailApiService } from './gmail-api.service';
 import { GmailOutcomesService } from './gmail-outcomes.service';
+import { SenderRegistryService, SenderRegistryUnavailableError } from './sender-registry.service';
 
 /** A pass that has run this long is presumed stuck; a new notification may start its own. */
 const STALE_PASS_MS = 20 * 60_000;
@@ -51,6 +53,7 @@ export class GmailProcessingService {
     private readonly jobSearchService: JobSearchService,
     private readonly suggestedActionsService: SuggestedActionsService,
     private readonly outcomes: GmailOutcomesService,
+    private readonly senders: SenderRegistryService,
   ) { }
 
   /**
@@ -246,39 +249,57 @@ export class GmailProcessingService {
         this.logger.debug(
           `[${messageId}] fetched: senderDomain=${parsedEmail.senderDomain ?? 'n/a'}, bodyChars=${parsedEmail.bodyText.length}`,
         );
-        // Mail the rules saw nothing in reaches the model only from a platform
-        // that carries application mail. Everything else (security alerts,
-        // receipts, newsletters, job-board alerts) is answered by the rules alone.
-        const fromApplicationPlatform = this.isApplicationPlatform(parsedEmail.senderDomain);
         stage = 'classify';
-        const classified = await this.classificationService.classify(parsedEmail, {
-          llmWithoutRuleMatch: fromApplicationPlatform,
-          // Mail the rules matched only weakly is held to the same rule.
-          llmForWeakEvidence: fromApplicationPlatform,
-        });
-        detail = {
-          intent: classified.intent,
-          confidence: classified.confidence,
-          source: classified.source,
-          escalationReason: classified.escalation?.reason,
-          escalationOutcome: classified.escalation?.outcome,
-        };
+        // Who sent it comes first: the registry answers for senders that are known not to carry
+        // application mail. A sender it does not know is classified as it always was.
+        const sender = await this.senders.lookup(parsedEmail.senderDomain);
+        detail = sender ? { senderClass: sender.class, senderClassSource: sender.source, senderClassStatus: sender.status } : {};
+        const early = this.answerFromSender(sender);
+        if (early) {
+          this.logger.log(`[${messageId}] ${early.outcome}: ${early.reason}, domain=${parsedEmail.senderDomain ?? 'n/a'}`);
+          result = { ...detail, ...early };
+        } else {
+          // Mail the rules saw nothing in reaches the model only from a platform
+          // that carries application mail. Everything else (security alerts,
+          // receipts, newsletters, job-board alerts) is answered by the rules alone.
+          const fromApplicationPlatform = sender?.class === 'platform';
+          const isAts = sender?.class === 'platform' || sender?.class === 'job_board';
+          const classified = await this.classificationService.classify(parsedEmail, {
+            llmWithoutRuleMatch: fromApplicationPlatform,
+            // Mail the rules matched only weakly is held to the same rule.
+            llmForWeakEvidence: fromApplicationPlatform,
+          });
+          detail = {
+            ...detail,
+            intent: classified.intent,
+            confidence: classified.confidence,
+            source: classified.source,
+            escalationReason: classified.escalation?.reason,
+            escalationOutcome: classified.escalation?.outcome,
+          };
 
-        // `source` tells held mail (rules) from model answers (llm), for counting.
-        this.logger.log(
-          `[${messageId}] intent=${classified.intent}, status=${classified.suggestedStatus}, source=${classified.source}, domain=${parsedEmail.senderDomain}` +
-          (classified.escalation ? `, escalation=${classified.escalation.reason}/${classified.escalation.outcome}` : ''),
-        );
+          // `source` tells held mail (rules) from model answers (llm), for counting.
+          this.logger.log(
+            `[${messageId}] intent=${classified.intent}, status=${classified.suggestedStatus}, source=${classified.source}, domain=${parsedEmail.senderDomain}` +
+            (classified.escalation ? `, escalation=${classified.escalation.reason}/${classified.escalation.outcome}` : ''),
+          );
 
-        stage = 'route';
-        let routed: Routed;
-        if (!classified.suggestedStatus) routed = { outcome: 'no-action', reason: 'no-status' };
-        else if (!parsedEmail.senderDomain) routed = { outcome: 'no-action', reason: 'no-sender-domain' };
-        else routed = await this.routeClassifiedEmail(userId, parsedEmail, classified, options.queueOnly);
-        result = { ...detail, ...routed };
+          stage = 'route';
+          let routed: Routed;
+          // Mail in a script the pipeline cannot read says nothing for a different reason than mail that says nothing.
+          if (!classified.suggestedStatus) routed = { outcome: 'no-action', reason: hasNonLatinScript(parsedEmail.subject) ? 'unsupported-language' : 'no-status' };
+          else if (!parsedEmail.senderDomain) routed = { outcome: 'no-action', reason: 'no-sender-domain' };
+          else routed = await this.routeClassifiedEmail(userId, parsedEmail, classified, isAts, options.queueOnly);
+          result = { ...detail, ...routed };
+        }
       } catch (err) {
         if (isRateLimited(err)) {
           this.logger.warn(`Rate limited while processing message ${messageId} — stopping this batch here`);
+          throw err;
+        }
+        if (err instanceof SenderRegistryUnavailableError) {
+          // Not this message's fault, and carrying on would read every sender as unknown: stop the pass, the cursor stays.
+          this.logger.error(`${err.message} — stopping this pass, the cursor stays`);
           throw err;
         }
         const e = err as { message?: string; response?: { status?: number; data?: unknown }; config?: { url?: string } };
@@ -374,12 +395,10 @@ export class GmailProcessingService {
     userId: number,
     email: ParsedEmail,
     result: EmailClassificationResult,
+    isAts: boolean,
     queueOnly = false,
   ): Promise<Routed> {
     const senderDomain = email.senderDomain!;
-    const suggestedStatus = result.suggestedStatus!;
-    const isAts = this.isAtsDomain(senderDomain);
-
     // Thread-based fast path: a previous accept already linked this thread.
     if (email.threadId) {
       const linked = await this.jobSearchService.findByThreadId(userId, email.threadId);
@@ -389,7 +408,7 @@ export class GmailProcessingService {
     }
 
     if (isAts) {
-      return this.emitLinkThreadAction(userId, email, result);
+      return this.emitLinkThreadAction(userId, email, result, true);
     }
 
     const companyName = extractCompanyName(senderDomain);
@@ -407,7 +426,7 @@ export class GmailProcessingService {
     }
 
     if (companyName) {
-      return this.emitLinkThreadAction(userId, email, result, companyName);
+      return this.emitLinkThreadAction(userId, email, result, false, companyName);
     }
 
     this.logger.log(
@@ -505,6 +524,7 @@ export class GmailProcessingService {
     userId: number,
     email: ParsedEmail,
     result: EmailClassificationResult,
+    isAtsSender: boolean,
     fallbackCompanyName?: string,
   ): Promise<Routed> {
     if (!email.threadId) {
@@ -529,7 +549,7 @@ export class GmailProcessingService {
       return { outcome: 'no-action', reason: 'no-candidates' };
     }
     const evidence = this.buildEvidence(email, result, {
-      isAtsDomain: this.isAtsDomain(email.senderDomain ?? ''),
+      isAtsDomain: isAtsSender,
       extractedCompanyName: fallbackCompanyName,
       candidates: candidates.map(c => ({
         jobId: c.jobId,
@@ -579,18 +599,15 @@ export class GmailProcessingService {
     };
   }
 
-  private isAtsDomain(domain: string): boolean {
-    return this.inDomains(domain, ATS_DOMAINS);
-  }
-
-  /** An ATS, HR or assessment platform: a sender whose mail is worth a model call even when no rule matched. */
-  private isApplicationPlatform(domain: string | undefined): boolean {
-    if (!domain) return false;
-    return this.isAtsDomain(domain) && !this.inDomains(domain, JOB_BOARD_DOMAINS);
-  }
-
-  private inDomains(domain: string, list: readonly string[]): boolean {
-    const lower = domain.toLowerCase();
-    return list.some(d => lower === d || lower.endsWith(`.${d}`));
+  /**
+   * What the sender alone settles, before any classification (and so before any model call): a marketing
+   * or alert sender in the registry is `filtered`, and nothing is classified or changed. Null means "carry
+   * on and classify": that is every other known sender (a job board's mail still goes to the rules) and
+   * every sender the registry does not know. Not knowing a sender never holds its mail.
+   */
+  private answerFromSender(sender: SenderEntry | null): Routed | null {
+    return sender && (sender.class === 'marketing' || sender.class === 'alert')
+      ? { outcome: 'filtered', reason: `sender-${sender.class}` }
+      : null;
   }
 }

@@ -14,8 +14,16 @@ export type PassStatus = 'running' | 'complete' | 'partial' | 'failed';
  *  - unverified: still could not be processed after MAX_MESSAGE_ATTEMPTS tries, so no verdict
  *                exists for it. It no longer holds the cursor and is not fetched again. It is
  *                the list to review, and to re-drive (delete its row, then run a backfill).
+ *  - filtered:   the sender is a marketing or alert sender in the registry (see `senderClass*`):
+ *                nothing was classified or changed. `reason` is `sender-<class>`.
  */
-export type MessageOutcomeKind = 'suggested' | 'applied' | 'no-action' | 'failed' | 'unverified';
+export type MessageOutcomeKind =
+  | 'suggested'
+  | 'applied'
+  | 'no-action'
+  | 'failed'
+  | 'unverified'
+  | 'filtered';
 
 /** One message's result. Ids, labels and numbers only: never mail text. */
 export interface MessageOutcome {
@@ -28,6 +36,10 @@ export interface MessageOutcome {
   escalationReason?: string;
   escalationOutcome?: string;
   suggestedActionId?: number;
+  /** What the sender registry said about the sender when this was decided (a snapshot, not a reference). Absent: unknown or not looked up. */
+  senderClass?: string;
+  senderClassSource?: string;
+  senderClassStatus?: string;
 }
 
 /** What is stored about a message from an earlier pass. */

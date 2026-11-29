@@ -9,6 +9,7 @@ import { SuggestedActionsModule } from '../suggested-actions/suggested-actions.m
 import { UsersModule } from '../users/users.module';
 import { GmailMessageOutcomeEntity } from './entities/gmail-message-outcome.entity';
 import { GmailPassEntity } from './entities/gmail-pass.entity';
+import { SenderRegistryEntity } from './entities/sender-registry.entity';
 import { GmailHelperService } from './services/gmail-helper.service';
 import { GmailAuthController } from './controllers/gmail-auth.controller';
 import { GmailWebhookController } from './controllers/gmail-webhook.controller';
@@ -17,13 +18,14 @@ import { GmailAuthService } from './services/gmail-auth.service';
 import { GmailCatchUpService } from './services/gmail-catch-up.service';
 import { GmailOutcomesService } from './services/gmail-outcomes.service';
 import { GmailProcessingService } from './services/gmail-processing.service';
+import { SenderRegistryService } from './services/sender-registry.service';
 import { GmailWatchService } from './services/gmail-watch.service';
 
 @Module({
   imports: [
     HttpModule,
     ConfigModule,
-    TypeOrmModule.forFeature([GmailPassEntity, GmailMessageOutcomeEntity]),
+    TypeOrmModule.forFeature([GmailPassEntity, GmailMessageOutcomeEntity, SenderRegistryEntity]),
     // Needed so GmailAuthService can sign/verify the OAuth `state` param
     // as a short-lived JWT instead of trusting a raw userId (see below).
     JwtModule.registerAsync({
@@ -38,7 +40,7 @@ import { GmailWatchService } from './services/gmail-watch.service';
     SuggestedActionsModule,
   ],
   controllers: [GmailAuthController, GmailWebhookController],
-  providers: [GmailAuthService, GmailApiService, GmailWatchService, GmailProcessingService, GmailOutcomesService, GmailCatchUpService, GmailHelperService],
+  providers: [GmailAuthService, GmailApiService, GmailWatchService, GmailProcessingService, GmailOutcomesService, GmailCatchUpService, GmailHelperService, SenderRegistryService],
   exports: [GmailAuthService, GmailApiService, GmailWatchService, GmailProcessingService],
 })
 export class GmailModule {}

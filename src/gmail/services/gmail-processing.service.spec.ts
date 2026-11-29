@@ -1,6 +1,8 @@
 import { ApplicationStatus } from '../../applications/enums/application-status.enum';
 import { GmailHistoryExpiredException } from '../exceptions/gmail-history-expired.exception';
+import { SENDER_REGISTRY_SEED_JOB_BOARDS, SENDER_REGISTRY_SEED_PLATFORMS } from '../../migrations/1795530000000-AddSenderRegistry';
 import { GmailProcessingService } from './gmail-processing.service';
+import { SenderRegistryService } from './sender-registry.service';
 
 type StoredState = { outcome: string; attempts: number; updatedAt: Date };
 
@@ -23,6 +25,21 @@ const fakeOutcomes = (seed: Record<string, StoredState> = {}) => {
       states.set(input.messageId, { outcome: input.result.outcome, attempts: input.attempts, updatedAt: new Date() });
     }),
   };
+};
+
+/**
+ * The real registry service over a stub table: the seeded platforms and job boards, plus any rows a test
+ * adds (`extra`: [domain, class, source?, status?]). A sender with no row is unknown to the registry.
+ */
+type RegistryRow = [domain: string, cls: string, source?: string, status?: string];
+const fakeRegistry = (extra: RegistryRow[] = [], find?: jest.Mock) => {
+  const rows: RegistryRow[] = [
+    ...SENDER_REGISTRY_SEED_PLATFORMS.map((d): RegistryRow => [d, 'platform', 'seed']),
+    ...SENDER_REGISTRY_SEED_JOB_BOARDS.map((d): RegistryRow => [d, 'job_board', 'seed']),
+    ...extra,
+  ];
+  const table = rows.map(([domain, cls, source = 'manual', status = 'verified'], i) => ({ id: i + 1, domain, class: cls, source, status }));
+  return new SenderRegistryService({ find: find ?? jest.fn().mockResolvedValue(table) } as any);
 };
 
 describe('GmailProcessingService.processNotification', () => {
@@ -54,6 +71,7 @@ describe('GmailProcessingService.processNotification', () => {
       {} as any,
       {} as any,
       fakeOutcomes() as any,
+      fakeRegistry() as any,
     );
 
     const logged: string[] = [];
@@ -89,6 +107,7 @@ describe('GmailProcessingService.processNotification: stale history cursor', () 
       {} as any,
       {} as any,
       fakeOutcomes() as any,
+      fakeRegistry() as any,
     );
     const warn = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined);
     return { service, userService, gmailApiService, warn };
@@ -130,6 +149,7 @@ describe('GmailProcessingService.processNotification: where the cursor lands', (
       {} as any,
       {} as any,
       fakeOutcomes() as any,
+      fakeRegistry() as any,
     );
     jest.spyOn((service as any).logger, 'log').mockImplementation(() => undefined);
     return { service, userService };
@@ -181,6 +201,7 @@ describe('GmailProcessingService.processNotification: overlapping notifications'
       {} as any,
       {} as any,
       fakeOutcomes() as any,
+      fakeRegistry() as any,
     );
     jest.spyOn((service as any).logger, 'log').mockImplementation(() => undefined);
     jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined);
@@ -247,7 +268,7 @@ describe('GmailProcessingService: message handling policy', () => {
   const rules = (suggestedStatus = 'Rejected') => ({ intent: 'rejection', confidence: 0.9, source: 'rules', suggestedStatus });
   const llm = (suggestedStatus = 'Rejected') => ({ intent: 'rejection', confidence: 0.6, source: 'llm', suggestedStatus });
 
-  const build = (over: { ids?: string[]; fetchMessage?: jest.Mock; classify?: jest.Mock; linked?: any; existing?: any; states?: Record<string, StoredState>; createResult?: any } = {}) => {
+  const build = (over: { ids?: string[]; fetchMessage?: jest.Mock; classify?: jest.Mock; linked?: any; existing?: any; states?: Record<string, StoredState>; createResult?: any; registry?: SenderRegistryService; candidates?: any[] } = {}) => {
     const outcomes = fakeOutcomes(over.states);
     const userService = {
       findByGmailEmail: jest.fn().mockResolvedValue({ userId: 3, gmailHistoryId: '100' }),
@@ -262,13 +283,13 @@ describe('GmailProcessingService: message handling policy', () => {
     const jobSearchService = {
       findByThreadId: jest.fn().mockResolvedValue(over.linked ?? null),
       findMatchingApplication: jest.fn().mockResolvedValue(over.existing ?? null),
-      findLinkCandidates: jest.fn().mockResolvedValue([]),
+      findLinkCandidates: jest.fn().mockResolvedValue(over.candidates ?? []),
       setStatus: jest.fn().mockResolvedValue(undefined),
     };
     const suggestedActionsService = { create: jest.fn().mockResolvedValue('createResult' in over ? over.createResult : { id: 41 }) };
     const service = new GmailProcessingService(
       userService as any, gmailApiService as any, classificationService as any, jobSearchService as any, suggestedActionsService as any,
-      outcomes as any,
+      outcomes as any, over.registry ?? fakeRegistry(),
     );
     for (const level of ['log', 'debug', 'warn', 'error'] as const) {
       jest.spyOn((service as any).logger, level).mockImplementation(() => undefined);
@@ -342,6 +363,198 @@ describe('GmailProcessingService: message handling policy', () => {
       await service.processNotification('me@gmail.com', '200');
 
       expect((service as any).logger.log).toHaveBeenCalledWith(expect.stringMatching(/\[m1\].*source=rules.*domain=acme\.com/));
+    });
+  });
+
+  describe('what the sender decides', () => {
+    const run = (b: { service: any }) => b.service.processNotification('me@gmail.com', '200');
+    const from = (domain: string | undefined, over: Record<string, unknown> = {}) =>
+      jest.fn().mockResolvedValue(email('m1', { senderDomain: domain, ...over }));
+    const candidates = [{ jobId: 7, companyName: 'Acme', status: ApplicationStatus.AWAITING_RESPONSE, applicationDate: new Date('2026-11-01') }];
+    const minutesAgo = (m: number) => new Date(Date.now() - m * 60_000);
+
+    describe('a marketing or alert sender in the registry', () => {
+      it.each(['marketing', 'alert'])('settles mail from a %s sender as filtered: nothing is classified, routed or changed', async (cls) => {
+        const b = build({ registry: fakeRegistry([['mailer.com', cls, 'llm', 'unverified']]), fetchMessage: from('news.mailer.com') });
+
+        await run(b);
+
+        expect(b.classificationService.classify).not.toHaveBeenCalled();
+        expect(b.jobSearchService.findByThreadId).not.toHaveBeenCalled();
+        expect(b.suggestedActionsService.create).not.toHaveBeenCalled();
+        expect(b.jobSearchService.setStatus).not.toHaveBeenCalled();
+        expect(b.outcomes.recorded).toEqual([
+          expect.objectContaining({
+            attempts: 1,
+            result: { outcome: 'filtered', reason: `sender-${cls}`, senderClass: cls, senderClassSource: 'llm', senderClassStatus: 'unverified' },
+          }),
+        ]);
+        expect(b.userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200'); // settled: it does not hold the cursor
+      });
+
+      it('is not looked at again by a later pass', async () => {
+        const b = build({
+          registry: fakeRegistry([['mailer.com', 'marketing']]),
+          states: { m1: { outcome: 'filtered', attempts: 1, updatedAt: minutesAgo(60) } },
+        });
+
+        await run(b);
+
+        expect(b.gmailApiService.fetchMessage).not.toHaveBeenCalled();
+        expect(b.outcomes.closePass).toHaveBeenCalledWith(77, expect.objectContaining({ skippedCount: 1 }));
+      });
+    });
+
+    describe('a platform or job board in the registry', () => {
+      it.each(['greenhouse.io', 'indeed.com'])('routes mail from %s by thread, with the sender marked as an ATS in the evidence', async (domain) => {
+        const b = build({ fetchMessage: from(domain), candidates });
+
+        await run(b);
+
+        expect(b.suggestedActionsService.create).toHaveBeenCalledWith(expect.objectContaining({
+          type: 'LINK_THREAD_TO_APPLICATION',
+          evidence: expect.objectContaining({ isAtsDomain: true }),
+        }));
+        expect(b.jobSearchService.findMatchingApplication).not.toHaveBeenCalled(); // no match on the domain: it says nothing about the employer
+      });
+
+      it('marks an employer that is not a platform as not an ATS, and matches it on the domain first', async () => {
+        const b = build({ fetchMessage: from('acme.com'), candidates });
+
+        await run(b);
+
+        expect(b.jobSearchService.findMatchingApplication).toHaveBeenCalledWith(3, 'acme');
+        expect(b.suggestedActionsService.create).toHaveBeenCalledWith(expect.objectContaining({
+          type: 'LINK_THREAD_TO_APPLICATION',
+          evidence: expect.objectContaining({ isAtsDomain: false }),
+        }));
+      });
+
+      it('is annotation only for a job board: the mail is classified by the rules, and the record says what the registry said', async () => {
+        const b = build({ fetchMessage: from('indeed.com'), candidates });
+
+        await run(b);
+
+        expect(b.classificationService.classify).toHaveBeenCalledTimes(1);
+        expect(b.outcomes.recorded[0].result).toMatchObject({
+          outcome: 'suggested', senderClass: 'job_board', senderClassSource: 'seed', senderClassStatus: 'verified',
+        });
+      });
+    });
+
+    describe('a sender the registry does not know', () => {
+      const unknown = (over: Record<string, unknown> = {}) =>
+        from('stripe-recruiting.io', { senderDisplayName: 'Jane Smith', subject: 'Following up on your application', ...over });
+
+      it('is classified exactly as it always was: the model is not let in, and the record carries no sender columns', async () => {
+        const b = build({ fetchMessage: unknown() });
+
+        await run(b);
+
+        expect(b.classificationService.classify).toHaveBeenCalledTimes(1);
+        expect(b.classificationService.classify.mock.calls[0][1]).toEqual({ llmWithoutRuleMatch: false, llmForWeakEvidence: false });
+        expect(b.outcomes.recorded[0].result).not.toHaveProperty('senderClass');
+        expect(b.outcomes.recorded[0].result.outcome).not.toBe('filtered');
+      });
+
+      it('is routed on its domain label as before, whatever the display name says', async () => {
+        const b = build({ fetchMessage: unknown({ senderDisplayName: 'Jane Smith', senderDomain: 'careers.stripe-recruiting.io' }), candidates });
+
+        await run(b);
+
+        expect(b.jobSearchService.findMatchingApplication).toHaveBeenCalledWith(3, 'stripe-recruiting');
+      });
+
+      it('never holds the mail: the cursor moves, and a pass that only met unknown senders is complete', async () => {
+        const b = build({ ids: ['m1', 'm2'], fetchMessage: jest.fn().mockImplementation(async (_u: number, id: string) =>
+          email(id, { senderDomain: 'somebody-new.io', senderDisplayName: 'Jane Smith' })) });
+
+        await run(b);
+
+        expect(b.classificationService.classify).toHaveBeenCalledTimes(2);
+        expect(b.userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200');
+        expect(b.outcomes.closePass).toHaveBeenCalledWith(77, expect.objectContaining({ status: 'complete' }));
+      });
+    });
+
+    describe('an employer the registry has a row for', () => {
+      it('is classified as before, and the record says what the registry said', async () => {
+        const b = build({ registry: fakeRegistry([['acme.com', 'employer', 'manual', 'verified']]) });
+
+        await run(b);
+
+        expect(b.classificationService.classify).toHaveBeenCalledTimes(1);
+        expect(b.classificationService.classify.mock.calls[0][1]).toEqual({ llmWithoutRuleMatch: false, llmForWeakEvidence: false });
+        expect(b.outcomes.recorded[0].result).toMatchObject({ senderClass: 'employer', senderClassSource: 'manual', senderClassStatus: 'verified' });
+      });
+
+      it('is matched on its own domain, not routed by thread like a platform', async () => {
+        const b = build({ registry: fakeRegistry([['acme.com', 'employer', 'manual']]), candidates });
+
+        await run(b);
+
+        expect(b.jobSearchService.findMatchingApplication).toHaveBeenCalledWith(3, 'acme');
+      });
+    });
+
+    describe('mail in a script the pipeline cannot read', () => {
+      const noSignal = jest.fn().mockResolvedValue({ intent: 'unknown', confidence: 0, source: 'rules' });
+
+      it('is recorded as unsupported-language, not no-status, when the rules find nothing in a mostly non-Latin subject', async () => {
+        const b = build({ fetchMessage: from('acme.com', { subject: 'זימון לראיון עבודה' }), classify: noSignal });
+
+        await run(b);
+
+        expect(b.outcomes.recorded[0].result).toMatchObject({ outcome: 'no-action', reason: 'unsupported-language' });
+      });
+
+      it.each([
+        ['an English subject', 'Your application status'],
+        ['a Latin-script subject in another language', 'Invitación a una entrevista'],
+        ['an English subject with a foreign name in it', 'Interview with דוד כהן'],
+      ])('stays no-status for %s', async (_label, subject) => {
+        const b = build({ fetchMessage: from('acme.com', { subject }), classify: noSignal });
+
+        await run(b);
+
+        expect(b.outcomes.recorded[0].result).toMatchObject({ outcome: 'no-action', reason: 'no-status' });
+      });
+    });
+
+    describe('attempts', () => {
+      it('keep counting from the stored number when a failure comes back', async () => {
+        const b = build({
+          states: { m1: { outcome: 'failed', attempts: 1, updatedAt: minutesAgo(10) } },
+          fetchMessage: jest.fn().mockRejectedValue(http(500)),
+        });
+
+        await run(b);
+
+        expect(b.outcomes.recorded.map((r) => [r.result.outcome, r.attempts])).toEqual([['failed', 2]]);
+      });
+    });
+
+    describe('when the registry cannot be read', () => {
+      const down = () => fakeRegistry([], jest.fn().mockRejectedValue(new Error('connection refused')));
+
+      it('stops the pass and keeps the cursor: reading every sender as unknown would be worse than waiting', async () => {
+        const b = build({ ids: ['m1', 'm2'], registry: down() });
+
+        await expect(run(b)).rejects.toThrow(/Sender registry unavailable: connection refused/);
+
+        expect(b.gmailApiService.fetchMessage).toHaveBeenCalledTimes(1); // m2 was never attempted
+        expect(b.userService.updateGmailHistoryId).not.toHaveBeenCalled();
+        expect(b.classificationService.classify).not.toHaveBeenCalled();
+      });
+
+      it('records nothing for the message and does not count it as an attempt', async () => {
+        const b = build({ registry: down() });
+
+        await expect(run(b)).rejects.toThrow();
+
+        expect(b.outcomes.recorded).toEqual([]);
+        expect(b.outcomes.closePass).toHaveBeenCalledWith(77, expect.objectContaining({ status: 'failed' }));
+      });
     });
   });
 
