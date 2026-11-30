@@ -11,7 +11,7 @@ describe('dispositionOf', () => {
     expect(dispositionOf(undefined, NOW)).toBe('process');
   });
 
-  it.each(['suggested', 'applied', 'no-action', 'unverified'])('treats %s as settled, however old or new', (outcome) => {
+  it.each(['suggested', 'applied', 'no-action', 'unverified', 'filtered'])('treats %s as settled, however old or new', (outcome) => {
     expect(dispositionOf(state(outcome, 1, 0), NOW)).toBe('settled');
     expect(dispositionOf(state(outcome, 1, 30 * 24 * 3600_000), NOW)).toBe('settled');
   });

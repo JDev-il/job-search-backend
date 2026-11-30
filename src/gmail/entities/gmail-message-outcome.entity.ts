@@ -47,6 +47,16 @@ export class GmailMessageOutcomeEntity {
   @Column({ name: 'suggested_action_id', type: 'int', nullable: true })
   suggestedActionId: number | null;
 
+  /** What the sender registry said about the sender when this was decided: a copy of the verdict, not a link to the row. */
+  @Column({ name: 'sender_class', type: 'varchar', length: 32, nullable: true })
+  senderClass: string | null;
+
+  @Column({ name: 'sender_class_source', type: 'varchar', length: 16, nullable: true })
+  senderClassSource: string | null;
+
+  @Column({ name: 'sender_class_status', type: 'varchar', length: 16, nullable: true })
+  senderClassStatus: string | null;
+
   /** How many times the message has been processed, this one included. */
   @Column({ name: 'attempts', type: 'int', default: 1 })
   attempts: number;

@@ -101,6 +101,21 @@ describe('GmailOutcomesService', () => {
       expect(outcomes.upsert.mock.calls[0][0]).toMatchObject({
         reason: null, intent: null, confidence: null, source: null,
         escalationReason: null, escalationOutcome: null, suggestedActionId: null,
+        senderClass: null, senderClassSource: null, senderClassStatus: null,
+      });
+    });
+
+    it('keeps what the sender registry said, as a copy of the verdict', async () => {
+      const { service, outcomes } = build();
+
+      await service.record({
+        userId: 3, messageId: 'm1', passId: 12, attempts: 1,
+        result: { outcome: 'filtered', reason: 'sender-marketing', senderClass: 'marketing', senderClassSource: 'llm', senderClassStatus: 'unverified' },
+      });
+
+      expect(outcomes.upsert.mock.calls[0][0]).toMatchObject({
+        outcome: 'filtered', reason: 'sender-marketing',
+        senderClass: 'marketing', senderClassSource: 'llm', senderClassStatus: 'unverified',
       });
     });
 
