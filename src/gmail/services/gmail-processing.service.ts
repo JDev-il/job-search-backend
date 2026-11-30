@@ -16,8 +16,12 @@ import { UserService } from '../../users/users.service';
 import { ATS_DOMAINS, JOB_BOARD_DOMAINS } from '../constants/gmail-data';
 import { GmailHistoryExpiredException } from '../exceptions/gmail-history-expired.exception';
 import { GmailReconnectRequiredException } from '../exceptions/gmail-reconnect-required.exception';
+import { MessageOutcome } from '../interfaces/gmail-outcome.interface';
+import { GmailHistoryRead } from '../interfaces/gmail.interface';
 import { extractCompanyName } from '../utils/company-name';
+import { dispositionOf, MAX_MESSAGE_ATTEMPTS } from '../utils/message-state';
 import { GmailApiService } from './gmail-api.service';
+import { GmailOutcomesService } from './gmail-outcomes.service';
 
 /** A pass that has run this long is presumed stuck; a new notification may start its own. */
 const STALE_PASS_MS = 20 * 60_000;
@@ -26,6 +30,15 @@ const STALE_PASS_MS = 20 * 60_000;
 const BACKFILL_DAYS = 7;
 const BACKFILL_MAX_MESSAGES = 50;
 const BACKFILL_COOLDOWN_MS = 15 * 60_000;
+
+/** What routing decided for one message (the processing log and the outcome record both read it). */
+type Routed = Pick<MessageOutcome, 'outcome' | 'reason' | 'suggestedActionId'>;
+
+/** What a batch did: whether a message is still due another try (the cursor must wait), and how many were left alone as already settled. */
+interface BatchResult {
+  held: boolean;
+  skipped: number;
+}
 
 @Injectable()
 export class GmailProcessingService {
@@ -37,6 +50,7 @@ export class GmailProcessingService {
     private readonly classificationService: EmailClassificationService,
     private readonly jobSearchService: JobSearchService,
     private readonly suggestedActionsService: SuggestedActionsService,
+    private readonly outcomes: GmailOutcomesService,
   ) { }
 
   /**
@@ -115,9 +129,9 @@ export class GmailProcessingService {
       return;
     }
 
-    let messageIds: string[];
+    let read: GmailHistoryRead;
     try {
-      messageIds = await this.gmailApiService.getNewMessageIds(user.userId, user.gmailHistoryId);
+      read = await this.gmailApiService.readHistory(user.userId, user.gmailHistoryId);
     } catch (err) {
       if (!(err instanceof GmailHistoryExpiredException)) throw err;
       // Gmail dropped the history for this cursor, so the mail in between can't
@@ -129,28 +143,102 @@ export class GmailProcessingService {
       await this.userService.updateGmailHistoryId(user.userId, newHistoryId);
       return;
     }
-    this.logger.log(`Processing ${messageIds.length} new message(s) for user ${user.userId}`);
+    this.logger.log(`Processing ${read.messageIds.length} new message(s) for user ${user.userId}`);
 
-    await this.processMessages(user.userId, messageIds, options);
+    // Nothing to read: no pass worth recording, only the cursor to move.
+    if (read.messageIds.length === 0) {
+      await this.userService.updateGmailHistoryId(user.userId, read.readToHistoryId ?? newHistoryId);
+      return;
+    }
 
-    await this.userService.updateGmailHistoryId(user.userId, newHistoryId);
+    const passId = await this.outcomes.openPass({
+      userId: user.userId,
+      triggeredBy: options.queueOnly ? 'catch-up' : 'push',
+      cursorBefore: user.gmailHistoryId,
+      announcedHistoryId: newHistoryId,
+      messageCount: read.messageIds.length,
+    });
+
+    const tally = { skipped: 0 };
+    try {
+      const batch = await this.processMessages(user.userId, read.messageIds, options, passId, tally);
+
+      // The cursor goes to where the read reached, not to the id the push announced:
+      // mail that landed before the read is then not read again, and an announced id
+      // ahead of what Gmail returned can no longer skip mail. Without a read position
+      // (Gmail omitted it) the announced id is used, as before.
+      //
+      // It stays where it is while a message that failed is still due another try:
+      // the next pass reads the same range, skips what is settled, and retries only
+      // that message. After MAX_MESSAGE_ATTEMPTS failures the message is recorded
+      // `unverified` and stops holding the cursor, so one bad message cannot block the mailbox.
+      const committed = batch.held ? undefined : (read.readToHistoryId ?? newHistoryId);
+      if (committed) await this.userService.updateGmailHistoryId(user.userId, committed);
+
+      await this.outcomes.closePass(passId, {
+        status: batch.held ? 'partial' : 'complete',
+        readToHistoryId: read.readToHistoryId,
+        committedCursor: committed,
+        skippedCount: tally.skipped,
+      });
+    } catch (err) {
+      await this.closePassAsFailed(passId, { readToHistoryId: read.readToHistoryId, skippedCount: tally.skipped });
+      throw err;
+    }
+  }
+
+  /** Closing the record must never hide the error that ended the pass. */
+  private async closePassAsFailed(
+    passId: number,
+    details: { readToHistoryId?: string; skippedCount?: number },
+  ): Promise<void> {
+    try {
+      await this.outcomes.closePass(passId, { status: 'failed', ...details });
+    } catch (closeErr) {
+      this.logger.warn(`Could not close the record of pass ${passId}: ${(closeErr as { message?: string })?.message ?? closeErr}`);
+    }
   }
 
   /**
-   * Fetch, classify and route each message in order.
+   * Fetch, classify and route each message in order, and record what became of
+   * each one.
    *
-   * A message that fails for its own reasons is logged and skipped, so one bad
-   * message can never block a mailbox. A rate limit is different: it is ours,
-   * it is temporary, and every message after this one would fail the same way,
-   * so the batch stops and the error propagates. The caller then leaves the
-   * history cursor where it was and the range is read again on the next push.
+   * A message an earlier pass already settled is not fetched again. One that
+   * failed is tried again only after RETRY_AFTER_MS, and recorded as
+   * `unverified` after MAX_MESSAGE_ATTEMPTS failures. A failing message never stops the ones after
+   * it, but while it is still due another try the batch reports `held`, and the
+   * caller leaves the history cursor where it was. A rate limit is different: it
+   * is ours, it is temporary, and every message after this one would fail the
+   * same way, so the batch stops and the error propagates (nothing is recorded
+   * for that message: the attempt did not count).
    */
   private async processMessages(
     userId: number,
     messageIds: string[],
     options: { queueOnly?: boolean } = {},
-  ): Promise<void> {
+    passId: number | null = null,
+    tally: { skipped: number } = { skipped: 0 },
+  ): Promise<BatchResult> {
+    const states = await this.outcomes.statesFor(userId, messageIds);
+    const now = Date.now();
+    let held = false;
+
     for (const messageId of messageIds) {
+      const state = states.get(messageId);
+      const disposition = dispositionOf(state, now);
+      if (disposition === 'settled' || disposition === 'parked') {
+        tally.skipped++;
+        continue;
+      }
+      if (disposition === 'deferred') {
+        held = true; // failed a moment ago: not yet, and the cursor waits for it
+        continue;
+      }
+
+      const attempts = (state?.attempts ?? 0) + 1;
+      let stage: 'fetch' | 'classify' | 'route' = 'fetch';
+      let detail: Partial<MessageOutcome> = {};
+      let result: MessageOutcome;
       try {
         const parsedEmail = await this.gmailApiService.fetchMessage(userId, messageId);
         // Never log message content (subject/body): it is restricted Gmail
@@ -162,21 +250,32 @@ export class GmailProcessingService {
         // that carries application mail. Everything else (security alerts,
         // receipts, newsletters, job-board alerts) is answered by the rules alone.
         const fromApplicationPlatform = this.isApplicationPlatform(parsedEmail.senderDomain);
-        const result = await this.classificationService.classify(parsedEmail, {
+        stage = 'classify';
+        const classified = await this.classificationService.classify(parsedEmail, {
           llmWithoutRuleMatch: fromApplicationPlatform,
           // Mail the rules matched only weakly is held to the same rule.
           llmForWeakEvidence: fromApplicationPlatform,
         });
+        detail = {
+          intent: classified.intent,
+          confidence: classified.confidence,
+          source: classified.source,
+          escalationReason: classified.escalation?.reason,
+          escalationOutcome: classified.escalation?.outcome,
+        };
 
         // `source` tells held mail (rules) from model answers (llm), for counting.
         this.logger.log(
-          `[${messageId}] intent=${result.intent}, status=${result.suggestedStatus}, source=${result.source}, domain=${parsedEmail.senderDomain}` +
-          (result.escalation ? `, escalation=${result.escalation.reason}/${result.escalation.outcome}` : ''),
+          `[${messageId}] intent=${classified.intent}, status=${classified.suggestedStatus}, source=${classified.source}, domain=${parsedEmail.senderDomain}` +
+          (classified.escalation ? `, escalation=${classified.escalation.reason}/${classified.escalation.outcome}` : ''),
         );
 
-        if (result.suggestedStatus && parsedEmail.senderDomain) {
-          await this.routeClassifiedEmail(userId, parsedEmail, result, options.queueOnly);
-        }
+        stage = 'route';
+        let routed: Routed;
+        if (!classified.suggestedStatus) routed = { outcome: 'no-action', reason: 'no-status' };
+        else if (!parsedEmail.senderDomain) routed = { outcome: 'no-action', reason: 'no-sender-domain' };
+        else routed = await this.routeClassifiedEmail(userId, parsedEmail, classified, options.queueOnly);
+        result = { ...detail, ...routed };
       } catch (err) {
         if (isRateLimited(err)) {
           this.logger.warn(`Rate limited while processing message ${messageId} — stopping this batch here`);
@@ -184,16 +283,34 @@ export class GmailProcessingService {
         }
         const e = err as { message?: string; response?: { status?: number; data?: unknown }; config?: { url?: string } };
         const status = e.response?.status;
-        const data = e.response?.data;
-        const url = e.config?.url;
-        this.logger.error(
-          `Failed to process message ${messageId}: ${e.message ?? err}` +
-          (status ? ` [HTTP ${status} from ${url}]` : '') +
-          (data ? ` body=${JSON.stringify(data)}` : '') +
-          ' — skipped',
-        );
+
+        if (stage === 'fetch' && status === 404) {
+          // Gmail lists a message in the history even if it was deleted before
+          // this pass got to it. Nothing will ever bring it back: settle it.
+          this.logger.log(`[${messageId}] is no longer in the mailbox (HTTP 404) — settled`);
+          result = { outcome: 'no-action', reason: 'message-gone' };
+        } else {
+          const parked = attempts >= MAX_MESSAGE_ATTEMPTS;
+          this.logger.error(
+            `Failed to process message ${messageId}: ${e.message ?? err}` +
+            (status ? ` [HTTP ${status} from ${e.config?.url}]` : '') +
+            (e.response?.data ? ` body=${JSON.stringify(e.response.data)}` : '') +
+            (parked
+              ? ` — unverified after ${attempts} attempts, it no longer holds the cursor back`
+              : ` — will retry (attempt ${attempts} of ${MAX_MESSAGE_ATTEMPTS})`),
+          );
+          // Past the last attempt there is still no verdict for the message: store it
+          // as `unverified` (a list to review) instead of leaving it `failed`.
+          result = { ...detail, outcome: parked ? 'unverified' : 'failed', reason: `${stage}-failed${status ? `:${status}` : ''}` };
+          if (!parked) held = true;
+        }
       }
+
+      // Outside the try on purpose: failing to write the record is a failure of
+      // the pass (the cursor stays), not of this message.
+      await this.outcomes.record({ userId, messageId, passId, attempts, result });
     }
+    return { held, skipped: tally.skipped };
   }
 
   private readonly backfillStartedAt = new Map<number, number>();
@@ -230,7 +347,17 @@ export class GmailProcessingService {
   public async backfillRecent(userId: number): Promise<void> {
     const messageIds = await this.gmailApiService.listRecentMessageIds(userId, BACKFILL_DAYS, BACKFILL_MAX_MESSAGES);
     this.logger.log(`Backfill for user ${userId}: ${messageIds.length} message(s) from the last ${BACKFILL_DAYS} days, suggested actions only`);
-    await this.processMessages(userId, messageIds, { queueOnly: true });
+    if (messageIds.length === 0) return;
+
+    const passId = await this.outcomes.openPass({ userId, triggeredBy: 'backfill', messageCount: messageIds.length });
+    const tally = { skipped: 0 };
+    try {
+      const batch = await this.processMessages(userId, messageIds, { queueOnly: true }, passId, tally);
+      await this.outcomes.closePass(passId, { status: batch.held ? 'partial' : 'complete', skippedCount: batch.skipped });
+    } catch (err) {
+      await this.closePassAsFailed(passId, { skippedCount: tally.skipped });
+      throw err;
+    }
   }
 
   /**
@@ -248,7 +375,7 @@ export class GmailProcessingService {
     email: ParsedEmail,
     result: EmailClassificationResult,
     queueOnly = false,
-  ): Promise<void> {
+  ): Promise<Routed> {
     const senderDomain = email.senderDomain!;
     const suggestedStatus = result.suggestedStatus!;
     const isAts = this.isAtsDomain(senderDomain);
@@ -257,14 +384,12 @@ export class GmailProcessingService {
     if (email.threadId) {
       const linked = await this.jobSearchService.findByThreadId(userId, email.threadId);
       if (linked) {
-        await this.suggestOrApplyStatusChange(userId, email, result, linked, /*forceQueue*/ queueOnly || !!result.reviewOnly);
-        return;
+        return this.suggestOrApplyStatusChange(userId, email, result, linked, /*forceQueue*/ queueOnly || !!result.reviewOnly);
       }
     }
 
     if (isAts) {
-      await this.emitLinkThreadAction(userId, email, result);
-      return;
+      return this.emitLinkThreadAction(userId, email, result);
     }
 
     const companyName = extractCompanyName(senderDomain);
@@ -274,23 +399,28 @@ export class GmailProcessingService {
       // Force queue when LLM was the source — we don't auto-apply lower-confidence calls —
       // and for a review-only answer (the rules' weak verdict kept when the model could not be asked).
       const forceQueue = result.source === 'llm' || !!result.reviewOnly || queueOnly;
-      await this.suggestOrApplyStatusChange(userId, email, result, existing, forceQueue);
-      return;
+      return this.suggestOrApplyStatusChange(userId, email, result, existing, forceQueue);
     }
 
     if (result.intent === EmailIntent.CONFIRMATION) {
-      await this.emitAutoCreateAction(userId, email, result, companyName);
-      return;
+      return this.emitAutoCreateAction(userId, email, result, companyName);
     }
 
     if (companyName) {
-      await this.emitLinkThreadAction(userId, email, result, companyName);
-      return;
+      return this.emitLinkThreadAction(userId, email, result, companyName);
     }
 
     this.logger.log(
       `No match for "${companyName}" and intent is ${result.intent} — skipping`,
     );
+    return { outcome: 'no-action', reason: 'no-company' };
+  }
+
+  /** A queued suggested action is `suggested`; a duplicate (the same message was suggested before) still is. */
+  private suggestedOutcome(created: { id?: number } | null): Routed {
+    return created
+      ? { outcome: 'suggested', suggestedActionId: created.id }
+      : { outcome: 'suggested', reason: 'already-suggested' };
   }
 
   private async suggestOrApplyStatusChange(
@@ -299,7 +429,7 @@ export class GmailProcessingService {
     result: EmailClassificationResult,
     target: JobSearchEntity,
     forceQueue: boolean,
-  ): Promise<void> {
+  ): Promise<Routed> {
     const suggestedStatus = result.suggestedStatus!;
     const current = target.status as ApplicationStatus;
 
@@ -308,11 +438,11 @@ export class GmailProcessingService {
     // can't be accepted.)
     if (TERMINAL_STATUSES.has(current)) {
       this.logger.log(`Skipped job ${target.jobId} (${target.companyName}): already closed (${current})`);
-      return;
+      return { outcome: 'no-action', reason: 'job-closed' };
     }
     if (current === suggestedStatus) {
       this.logger.log(`Skipped job ${target.jobId} (${target.companyName}): already ${current}`);
-      return;
+      return { outcome: 'no-action', reason: 'already-status' };
     }
 
     if (!forceQueue && result.source === 'rules') {
@@ -322,7 +452,7 @@ export class GmailProcessingService {
       this.logger.log(
         `Auto-applied job ${target.jobId} (${target.companyName}) → ${suggestedStatus}`,
       );
-      return;
+      return { outcome: 'applied' };
     }
 
     // Queue for user confirmation.
@@ -334,7 +464,7 @@ export class GmailProcessingService {
       toStatus: suggestedStatus,
       intent: result.intent,
     };
-    await this.suggestedActionsService.create({
+    const created = await this.suggestedActionsService.create({
       userId,
       jobId: target.jobId,
       type: SuggestedActionType.StatusChange,
@@ -343,6 +473,7 @@ export class GmailProcessingService {
       question: `Mark "${target.companyName}" as ${suggestedStatus}?`,
       gmailMessageId: email.messageId,
     });
+    return this.suggestedOutcome(created);
   }
 
   private async emitAutoCreateAction(
@@ -350,7 +481,7 @@ export class GmailProcessingService {
     email: ParsedEmail,
     result: EmailClassificationResult,
     companyName: string,
-  ): Promise<void> {
+  ): Promise<Routed> {
     const evidence = this.buildEvidence(email, result, { extractedCompanyName: companyName });
     const suggested: SuggestedChange = {
       kind: SuggestedActionType.AutoCreateApplication,
@@ -359,7 +490,7 @@ export class GmailProcessingService {
       intent: result.intent,
       threadId: email.threadId,
     };
-    await this.suggestedActionsService.create({
+    const created = await this.suggestedActionsService.create({
       userId,
       type: SuggestedActionType.AutoCreateApplication,
       evidence,
@@ -367,6 +498,7 @@ export class GmailProcessingService {
       question: `Add a new application for "${companyName}" (${result.suggestedStatus})?`,
       gmailMessageId: email.messageId,
     });
+    return this.suggestedOutcome(created);
   }
 
   private async emitLinkThreadAction(
@@ -374,12 +506,12 @@ export class GmailProcessingService {
     email: ParsedEmail,
     result: EmailClassificationResult,
     fallbackCompanyName?: string,
-  ): Promise<void> {
+  ): Promise<Routed> {
     if (!email.threadId) {
       this.logger.debug(
         `[${email.messageId}] no threadId — cannot emit LINK_THREAD_TO_APPLICATION`,
       );
-      return;
+      return { outcome: 'no-action', reason: 'no-thread' };
     }
     const candidates = await this.jobSearchService.findLinkCandidates(
       userId,
@@ -394,7 +526,7 @@ export class GmailProcessingService {
       this.logger.log(
         `[${email.messageId}] no candidate applications to link — skipping`,
       );
-      return;
+      return { outcome: 'no-action', reason: 'no-candidates' };
     }
     const evidence = this.buildEvidence(email, result, {
       isAtsDomain: this.isAtsDomain(email.senderDomain ?? ''),
@@ -414,7 +546,7 @@ export class GmailProcessingService {
       toStatus: intentValid ? result.suggestedStatus : undefined,
     };
     const hint = email.senderDisplayName ?? fallbackCompanyName ?? email.senderDomain ?? 'this thread';
-    await this.suggestedActionsService.create({
+    const created = await this.suggestedActionsService.create({
       userId,
       type: SuggestedActionType.LinkThreadToApplication,
       evidence,
@@ -422,6 +554,7 @@ export class GmailProcessingService {
       question: `Which application does this email from "${hint}" belong to?`,
       gmailMessageId: email.messageId,
     });
+    return this.suggestedOutcome(created);
   }
 
   private buildEvidence(

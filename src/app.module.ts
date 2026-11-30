@@ -14,6 +14,8 @@ import { JobSearchEntity } from './job-search/entities/job-search.entity';
 import { JobSearchModule } from './job-search/job-search.module';
 import { MCPModule } from './mcp/mcp.module';
 import { SuggestedActionEntity } from './suggested-actions/entities/suggested-action.entity';
+import { GmailMessageOutcomeEntity } from './gmail/entities/gmail-message-outcome.entity';
+import { GmailPassEntity } from './gmail/entities/gmail-pass.entity';
 import { SuggestedActionsModule } from './suggested-actions/suggested-actions.module';
 import { UserEntity } from './users/entities/user.entity';
 import { UsersModule } from './users/users.module';
@@ -34,7 +36,7 @@ import { UsersModule } from './users/users.module';
         username: configService.get<string>('DB_USER'),
         password: configService.get<string>('DB_PASSWORD'),
         database: configService.get<string>('DB_NAME'),
-        entities: [UserEntity, JobSearchEntity, JobSearchCriteriaEntity, SuggestedActionEntity],
+        entities: [UserEntity, JobSearchEntity, JobSearchCriteriaEntity, SuggestedActionEntity, GmailPassEntity, GmailMessageOutcomeEntity],
         synchronize: false  // Set to false in production
       }),
     }),

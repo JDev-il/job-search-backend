@@ -63,8 +63,30 @@ export class UserService {
     return this.userRepository.findOne({ where: { gmailEmail } });
   }
 
+  /**
+   * Moves the history cursor forward, never back. Gmail history ids only grow, so a
+   * lower one is a stale write (an older pass finishing late, a replayed
+   * notification) and would make the next pass read the same range again. The
+   * comparison is done by the database, in the same statement as the write, so two
+   * passes cannot race each other past it. An empty cursor is always replaced.
+   */
   async updateGmailHistoryId(userId: number, historyId: string): Promise<void> {
-    await this.userRepository.update(userId, { gmailHistoryId: historyId });
+    if (!/^\d+$/.test(historyId)) {
+      throw new Error('Gmail history ids are numeric; refusing to store a malformed cursor');
+    }
+    await this.userRepository
+      .createQueryBuilder()
+      .update(UserEntity)
+      .set({ gmailHistoryId: historyId })
+      .where('user_id = :userId', { userId })
+      // Numeric compare, decided in the same statement as the write. A stored
+      // value that is not a number is a corrupt cursor: it is replaced rather
+      // than compared, since the cast would throw and wedge the cursor for good.
+      .andWhere(
+        "(gmail_history_id IS NULL OR (CASE WHEN gmail_history_id ~ '^[0-9]+$' THEN CAST(gmail_history_id AS NUMERIC) < CAST(:historyId AS NUMERIC) ELSE TRUE END))",
+        { historyId },
+      )
+      .execute();
   }
 
   async saveGmailWatchData(userId: number, historyId: string, gmailEmail: string): Promise<void> {
