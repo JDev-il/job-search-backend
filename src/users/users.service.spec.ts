@@ -26,7 +26,7 @@ describe('UserService.clearGmailTokensIfRefreshToken', () => {
     await expect(service.clearGmailTokensIfRefreshToken(3, 'refresh-1')).resolves.toBe(false);
   });
 
-  it('clears the gmail_* fields and nothing that belongs to the login', async () => {
+  it('clears the tokens, keeps the address, and touches nothing that belongs to the login', async () => {
     repo.update.mockResolvedValue({ affected: 1 });
 
     await service.clearGmailTokensIfRefreshToken(3, 'refresh-1');
@@ -36,7 +36,6 @@ describe('UserService.clearGmailTokensIfRefreshToken', () => {
       gmailRefreshToken: null,
       gmailTokenExpiry: null,
       gmailHistoryId: null,
-      gmailEmail: null,
     });
   });
 });

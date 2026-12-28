@@ -7,6 +7,7 @@ import { GOOGLE_AUTH_URL, GOOGLE_REVOKE_URL } from '../../auth/constants';
 import { UserService } from '../../users/users.service';
 import { GMAIL_URLS } from '../constants/urls';
 import { GmailReconnectRequiredException } from '../exceptions/gmail-reconnect-required.exception';
+import { GmailConnectionStatus, GmailStatusResponse } from '../interfaces/gmail.interface';
 import { GmailHelperService } from './gmail-helper.service';
 
 const OAUTH_STATE_PURPOSE = 'gmail-oauth-state';
@@ -15,6 +16,10 @@ const OAUTH_STATE_PURPOSE = 'gmail-oauth-state';
 function isInvalidGrant(err: unknown): boolean {
   const body = (err as { response?: { data?: { error?: unknown } } })?.response?.data;
   return body?.error === 'invalid_grant';
+}
+
+function isSameMailbox(a: string, b: string): boolean {
+  return a.toLowerCase() === b.toLowerCase();
 }
 
 @Injectable()
@@ -34,7 +39,7 @@ export class GmailAuthService {
     this.redirectUri = this.configService.get<string>('GOOGLE_GMAIL_REDIRECT_URI');
   }
 
-  public getAuthUrl(userId: number): string {
+  public getAuthUrl(userId: number, loginEmail: string): string {
     // `state` used to be a raw, unsigned userId: anyone completing their
     // OWN Google consent could call the callback with a different userId
     // as `state` and have their Gmail tokens saved onto that other
@@ -51,6 +56,7 @@ export class GmailAuthService {
       scope: GMAIL_URLS.SCOPE,
       access_type: 'offline',
       prompt: 'consent', // ensures refresh_token is always returned
+      login_hint: loginEmail, // preselects the account; the callback still verifies it
       state,
     });
     return `${GOOGLE_AUTH_URL}?${params.toString()}`;
@@ -70,17 +76,32 @@ export class GmailAuthService {
     }
   }
 
-  public async exchangeCodeForTokens(code: string, userId: number): Promise<{ gmailEmail: string }> {
+  /**
+   * Stores the connection and returns the mailbox, or returns null and stores
+   * nothing when the chosen Google account isn't the one the user logs in with.
+   */
+  public async exchangeCodeForTokens(code: string, userId: number): Promise<string | null> {
     const response = await this.gmailHelperService.gmailToken(code);
     const { access_token, refresh_token, expires_in } = response.data;
     const expiry = new Date(Date.now() + expires_in * 1000);
     const profile = await this.gmailHelperService.gmailProfile(access_token);
     const gmailEmail = profile.data.emailAddress;
 
+    const { email } = await this.userService.findOneById(userId);
+    if (!isSameMailbox(gmailEmail, email)) {
+      this.logger.warn(`Gmail connect rejected for user ${userId}: the mailbox differs from the login email`);
+      return null;
+    }
+
+    // A history cursor belongs to one mailbox; never carry it over to another.
+    const previous = (await this.userService.getGmailTokens(userId))?.gmailEmail;
+    if (previous && !isSameMailbox(previous, gmailEmail)) {
+      await this.userService.resetGmailHistoryId(userId);
+    }
     await this.userService.saveGmailTokens(userId, access_token, refresh_token, expiry, gmailEmail);
 
     this.logger.log(`Gmail tokens saved for user ${userId}, email=${gmailEmail}`);
-    return { gmailEmail };
+    return gmailEmail;
   }
 
   public async getValidToken(userId: number): Promise<string> {
@@ -98,9 +119,24 @@ export class GmailAuthService {
     return this.refreshAccessToken(userId, tokens.gmailRefreshToken);
   }
 
-  public async getGmailStatus(userId: number): Promise<{ gmailEmail: string | null }> {
-    const tokens = await this.userService.getGmailTokens(userId);
-    return { gmailEmail: tokens?.gmailEmail ?? null };
+  public async getGmailStatus(userId: number, loginEmail: string): Promise<GmailStatusResponse> {
+    const gmailEmail = (await this.userService.getGmailTokens(userId))?.gmailEmail ?? null;
+    const status = await this.connectionStatus(userId, gmailEmail, loginEmail);
+    const authUrl = status === 'connected' ? null : this.getAuthUrl(userId, loginEmail);
+    return { status, gmailEmail, authUrl };
+  }
+
+  private async connectionStatus(userId: number, gmailEmail: string | null, loginEmail: string): Promise<GmailConnectionStatus> {
+    if (!gmailEmail) return 'missing';
+    if (!isSameMailbox(gmailEmail, loginEmail)) return 'mismatched';
+    try {
+      // Refreshes an expired access token, so a revoked grant surfaces here.
+      await this.getValidToken(userId);
+      return 'connected';
+    } catch (err) {
+      if (err instanceof GmailReconnectRequiredException) return 'expired';
+      throw err;
+    }
   }
 
   public async disconnectGmail(userId: number): Promise<void> {

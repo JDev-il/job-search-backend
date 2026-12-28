@@ -3,7 +3,6 @@ import { ConfigService } from '@nestjs/config';
 import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcrypt';
-import { GmailWatchService } from '../gmail/services/gmail-watch.service';
 import { TestingService } from '../temp/testing.service';
 import { UserService } from '../users/users.service';
 import { AuthorizedUserDto, PayloadUserDto, ValidatedLoginDto } from './dto/user/login-user.dto';
@@ -15,7 +14,6 @@ export class AuthService {
     private readonly usersService: UserService,
     private configService: ConfigService,
     private readonly testingService: TestingService,
-    private readonly gmailWatchService: GmailWatchService,
   ) {
     // this.testingService.testProtectedRoute()
   }
@@ -25,8 +23,6 @@ export class AuthService {
     email: string;
     firstName: string;
     lastName: string;
-    accessToken: string;
-    refreshToken: string;
   }): Promise<string> {
     let user = await this.usersService.findByGoogleId(googleUser.googleId);
 
@@ -43,15 +39,6 @@ export class AuthService {
           lastName: googleUser.lastName,
         });
       }
-    }
-
-    const expiry = new Date(Date.now() + 3600 * 1000);
-    await this.usersService.saveGmailTokens(user.userId, googleUser.accessToken, googleUser.refreshToken, expiry, googleUser.email);
-
-    try {
-      await this.gmailWatchService.registerWatch(user.userId, googleUser.email);
-    } catch {
-      // Non-fatal: watch registration can be retried by cron
     }
 
     return this.tokenGenerator({ userId: user.userId, email: user.email }).then((t) => t.auth_token);

@@ -22,7 +22,8 @@ export class GmailWatchService {
     this.pubSubTopic = this.configService.get<string>('GMAIL_PUBSUB_TOPIC');
   }
 
-  async registerWatch(userId: number, gmailEmail: string): Promise<void> {
+  /** Never throws; false means no watch is registered. */
+  async registerWatch(userId: number, gmailEmail: string): Promise<boolean> {
     try {
       const token = await this.gmailAuthService.getValidToken(userId);
       const response = await firstValueFrom(
@@ -38,11 +39,12 @@ export class GmailWatchService {
       const { historyId } = response.data;
       await this.userService.saveGmailWatchData(userId, historyId, gmailEmail);
       this.logger.log(`Watch registered for user ${userId} (${gmailEmail}), historyId=${historyId}`);
+      return true;
     }
     catch (err) {
       if (err instanceof GmailReconnectRequiredException) {
         this.logger.warn(`Not registering a Gmail watch for user ${userId}: Gmail needs to be reconnected`);
-        return;
+        return false;
       }
       // message/status/body only — the axios error's `config` carries the Bearer header.
       const e = err as { message?: string; response?: { status?: number; data?: unknown } };
@@ -51,14 +53,16 @@ export class GmailWatchService {
         (e?.response?.status ? ` [HTTP ${e.response.status}]` : '') +
         (e?.response?.data ? ` body=${JSON.stringify(e.response.data)}` : ''),
       );
+      return false;
     }
   }
 
   async renewWatch(userId: number): Promise<void> {
     const user = await this.userService.findOneById(userId);
     if (!user.gmailEmail) return;
-    await this.registerWatch(userId, user.gmailEmail);
-    this.logger.log(`Watch renewed for user ${userId}`);
+    if (await this.registerWatch(userId, user.gmailEmail)) {
+      this.logger.log(`Watch renewed for user ${userId}`);
+    }
   }
 
   /** Re-register watches for all connected users every 6 days (Gmail watch expires after 7 days) */

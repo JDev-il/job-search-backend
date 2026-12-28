@@ -21,6 +21,13 @@ const DISCONNECTED_GMAIL = {
   gmailEmail: null,
 };
 
+const DEAD_GRANT = {
+  gmailAccessToken: null,
+  gmailRefreshToken: null,
+  gmailTokenExpiry: null,
+  gmailHistoryId: null,
+};
+
 @Injectable()
 export class UserService {
 
@@ -97,6 +104,10 @@ export class UserService {
     await this.userRepository.update({ userId, gmailHistoryId: IsNull() }, { gmailHistoryId: historyId });
   }
 
+  async resetGmailHistoryId(userId: number): Promise<void> {
+    await this.userRepository.update(userId, { gmailHistoryId: null });
+  }
+
   async findUsersWithGmail(): Promise<UserEntity[]> {
     return this.userRepository
       .createQueryBuilder('user')
@@ -130,15 +141,16 @@ export class UserService {
   }
 
   /**
-   * Drops the Gmail connection only while the stored refresh token is still
+   * Drops the Gmail tokens only while the stored refresh token is still
    * the one that just failed. If the user reconnected while the failing
    * refresh was in flight, the row holds a newer token and is left alone.
-   * Only the gmail_* columns are touched, never the user's own login data.
+   * Only the gmail_* columns are touched, never the user's own login data. The
+   * address stays, so the status reads "expired" rather than "never connected".
    */
   async clearGmailTokensIfRefreshToken(userId: number, refreshToken: string): Promise<boolean> {
     const result = await this.userRepository.update(
       { userId, gmailRefreshToken: refreshToken },
-      DISCONNECTED_GMAIL,
+      DEAD_GRANT,
     );
     return (result.affected ?? 0) > 0;
   }

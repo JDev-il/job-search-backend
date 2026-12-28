@@ -92,3 +92,13 @@ export interface GmailWatchResponse {
   historyId: string;
   expiration: string;
 }
+export type GmailConnectionStatus = 'connected' | 'missing' | 'mismatched' | 'expired';
+
+export type GmailConnectResult = 'connected' | 'declined' | 'mismatch' | 'failed';
+
+export interface GmailStatusResponse {
+  status: GmailConnectionStatus;
+  gmailEmail: string | null;
+  /** Google consent URL; null while connected. */
+  authUrl: string | null;
+}

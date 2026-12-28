@@ -28,7 +28,7 @@ describe('GmailWatchService.registerWatch', () => {
   it('registers the watch and stores the returned historyId', async () => {
     httpService.post.mockReturnValue(of({ data: { historyId: '555' } }));
 
-    await service.registerWatch(3, 'me@gmail.com');
+    await expect(service.registerWatch(3, 'me@gmail.com')).resolves.toBe(true);
 
     expect(httpService.post).toHaveBeenCalledWith(
       expect.any(String),
@@ -41,7 +41,7 @@ describe('GmailWatchService.registerWatch', () => {
   it('does not throw and does not call Gmail when the user has to reconnect', async () => {
     gmailAuthService.getValidToken.mockRejectedValue(new GmailReconnectRequiredException());
 
-    await expect(service.registerWatch(3, 'me@gmail.com')).resolves.toBeUndefined();
+    await expect(service.registerWatch(3, 'me@gmail.com')).resolves.toBe(false);
 
     expect(httpService.post).not.toHaveBeenCalled();
     expect(userService.saveGmailWatchData).not.toHaveBeenCalled();
@@ -57,7 +57,7 @@ describe('GmailWatchService.registerWatch', () => {
       })),
     );
 
-    await expect(service.registerWatch(3, 'me@gmail.com')).resolves.toBeUndefined();
+    await expect(service.registerWatch(3, 'me@gmail.com')).resolves.toBe(false);
 
     const logged = error.mock.calls[0][0] as string;
     expect(logged).toContain('status code 403');
@@ -69,7 +69,7 @@ describe('GmailWatchService.registerWatch', () => {
   it('also logs (instead of throwing) an unexpected failure while fetching the token', async () => {
     gmailAuthService.getValidToken.mockRejectedValue(new Error('db down'));
 
-    await expect(service.registerWatch(3, 'me@gmail.com')).resolves.toBeUndefined();
+    await expect(service.registerWatch(3, 'me@gmail.com')).resolves.toBe(false);
     expect(error.mock.calls[0][0]).toContain('db down');
   });
 });

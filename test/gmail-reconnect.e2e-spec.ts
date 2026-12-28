@@ -33,6 +33,7 @@ const JWT_SECRET_KEY = 'gmail-reconnect-test-secret';
 const config: Record<string, string> = {
   JWT_SECRET_KEY,
   GOOGLE_CLIENT_ID: 'client-id',
+  FRONTEND_URL: 'http://localhost:4200',
   GOOGLE_GMAIL_REDIRECT_URI: 'http://localhost:3000/api/auth/gmail/callback',
 };
 
@@ -65,8 +66,10 @@ describe('Gmail reconnect after invalid_grant', () => {
     gmailToken: jest.fn(),
     gmailProfile: jest.fn(),
   };
-  const gmailWatchService = { registerWatch: jest.fn().mockResolvedValue(undefined) };
+  const gmailWatchService = { registerWatch: jest.fn().mockResolvedValue(true) };
   const userService = {
+    findOneById: jest.fn(async () => ({ email: 'me@gmail.com' })),
+    resetGmailHistoryId: jest.fn(async () => { store.gmailHistoryId = null; }),
     getGmailTokens: jest.fn(async () => ({ ...store })),
     updateGmailAccessToken: jest.fn(async (_id: number, access: string, expiry: Date) => {
       Object.assign(store, { gmailAccessToken: access, gmailTokenExpiry: expiry });
@@ -76,13 +79,13 @@ describe('Gmail reconnect after invalid_grant', () => {
     }),
     clearGmailTokensIfRefreshToken: jest.fn(async (_id: number, refresh: string) => {
       if (store.gmailRefreshToken !== refresh) return false;
-      Object.assign(store, NO_GMAIL);
+      Object.assign(store, { ...NO_GMAIL, gmailEmail: store.gmailEmail });
       return true;
     }),
   };
 
   const jwt = new JwtService({ secret: JWT_SECRET_KEY });
-  const session = `Bearer ${jwt.sign({ userId: 3, email: 'me@example.com' })}`;
+  const session = `Bearer ${jwt.sign({ userId: 3, email: 'me@gmail.com' })}`;
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({
@@ -134,14 +137,15 @@ describe('Gmail reconnect after invalid_grant', () => {
 
     expect(res.body.code).toBe(GMAIL_RECONNECT_REQUIRED);
     expect(userService.clearGmailTokensIfRefreshToken).toHaveBeenCalledWith(3, 'dead-refresh');
-    expect(store).toEqual(NO_GMAIL);
+    expect(store).toEqual({ ...NO_GMAIL, gmailEmail: 'me@gmail.com' });
   });
 
-  it('2. the user stays logged in: the same session still works and Gmail simply shows as not connected', async () => {
+  it('2. the user stays logged in: the same session still works and Gmail shows as expired, with a way back', async () => {
     await request(app.getHttpServer())
       .get('/api/auth/gmail/status')
       .set('Authorization', session)
-      .expect(200, { gmailEmail: null });
+      .expect(200)
+      .expect((res) => expect(res.body).toMatchObject({ status: 'expired', gmailEmail: 'me@gmail.com', authUrl: expect.stringContaining('login_hint=me%40gmail.com') }));
   });
 
   // Google sends the browser to the callback, which carries no bearer token at all.
@@ -156,8 +160,8 @@ describe('Gmail reconnect after invalid_grant', () => {
     const callback = await request(app.getHttpServer())
       .get('/api/auth/gmail/callback')
       .query({ code: 'one-time-code', state })
-      .expect(200);
-    expect(callback.text).toContain('gmail-connected');
+      .expect(302);
+    expect(callback.headers.location).toBe('http://localhost:4200/activity?gmail=connected');
   };
 
   it('3. the user can start reconnecting without logging in again, and Gmail works afterwards', async () => {
@@ -167,7 +171,7 @@ describe('Gmail reconnect after invalid_grant', () => {
     await request(app.getHttpServer())
       .get('/api/auth/gmail/status')
       .set('Authorization', session)
-      .expect(200, { gmailEmail: 'me@gmail.com' });
+      .expect(200, { status: 'connected', gmailEmail: 'me@gmail.com', authUrl: null });
 
     await request(app.getHttpServer())
       .get('/api/probe/gmail-token')
@@ -200,5 +204,41 @@ describe('Gmail reconnect after invalid_grant', () => {
     expect(res.status).toBe(409);
     expect(store.gmailRefreshToken).toBe('fresh-refresh');
     expect(store.gmailEmail).toBe('me@gmail.com');
+  });
+
+  const callbackResult = async (query: Record<string, string>) => {
+    const urlRes = await request(app.getHttpServer()).get('/api/auth/gmail/url').set('Authorization', session).expect(200);
+    const state = new URL(urlRes.body.url).searchParams.get('state');
+    const res = await request(app.getHttpServer()).get('/api/auth/gmail/callback').query({ state, ...query }).expect(302);
+    return new URL(res.headers.location).searchParams.get('gmail');
+  };
+
+  it('5. another Google account is rejected and nothing is stored', async () => {
+    const before = { ...store };
+    helper.gmailProfile.mockResolvedValueOnce({ data: { emailAddress: 'other@gmail.com' } });
+    await expect(callbackResult({ code: 'c' })).resolves.toBe('mismatch');
+    expect(store).toEqual(before);
+  });
+
+  it('6. cancel reads as declined, a failed watch as failed, a bad state as failed', async () => {
+    await expect(callbackResult({ error: 'access_denied' })).resolves.toBe('declined');
+    gmailWatchService.registerWatch.mockResolvedValueOnce(false);
+    await expect(callbackResult({ code: 'c' })).resolves.toBe('failed');
+    await expect(callbackResult({ code: 'c', state: 'forged' })).resolves.toBe('failed');
+  });
+
+  it('7. a stored mailbox that differs from the login is mismatched, and replacing it drops the old cursor', async () => {
+    store = { ...store, gmailEmail: 'other@gmail.com', gmailHistoryId: '999' };
+    const res = await request(app.getHttpServer()).get('/api/auth/gmail/status').set('Authorization', session).expect(200);
+    expect(res.body.status).toBe('mismatched');
+    await expect(callbackResult({ code: 'c' })).resolves.toBe('connected');
+    expect(store.gmailHistoryId).toBeNull();
+    expect(store.gmailEmail).toBe('me@gmail.com');
+  });
+
+  it('8. never connected is missing', async () => {
+    store = { ...NO_GMAIL };
+    const res = await request(app.getHttpServer()).get('/api/auth/gmail/status').set('Authorization', session).expect(200);
+    expect(res.body).toMatchObject({ status: 'missing', gmailEmail: null });
   });
 });

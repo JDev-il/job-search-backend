@@ -294,14 +294,14 @@ describe('Phase 2: guards use the JWT only, never query/body', () => {
     );
 
     it('getAuthUrl embeds a signed state, not a bare userId', () => {
-      const url = gmailAuthService.getAuthUrl(42);
+      const url = gmailAuthService.getAuthUrl(42, 'me@gmail.com');
       const state = new URL(url).searchParams.get('state')!;
       expect(state).not.toBe('42');
       expect(() => jwtService.verify(state)).not.toThrow();
     });
 
     it('verifyStateToken recovers the original userId for a state it issued', () => {
-      const url = gmailAuthService.getAuthUrl(42);
+      const url = gmailAuthService.getAuthUrl(42, 'me@gmail.com');
       const state = new URL(url).searchParams.get('state')!;
       expect(gmailAuthService.verifyStateToken(state)).toBe(42);
     });
