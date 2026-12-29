@@ -89,7 +89,7 @@ describe('GmailProcessingService.processNotification', () => {
       expect(line).not.toContain(SUBJECT);
       expect(line).not.toContain('final round');
     }
-    expect(userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200');
+    expect(userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200', expect.stringContaining('@'));
   });
 });
 
@@ -120,7 +120,7 @@ describe('GmailProcessingService.processNotification: stale history cursor', () 
 
     await expect(service.processNotification('me@gmail.com', '900')).resolves.toBeUndefined();
 
-    expect(userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '900');
+    expect(userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '900', expect.stringContaining('@'));
     expect(gmailApiService.fetchMessage).not.toHaveBeenCalled();
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('expired'));
   });
@@ -161,7 +161,7 @@ describe('GmailProcessingService.processNotification: where the cursor lands', (
     await service.processNotification('me@gmail.com', '200'); // the push announced 200, the read reached 260
 
     expect(userService.updateGmailHistoryId).toHaveBeenCalledTimes(1);
-    expect(userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '260');
+    expect(userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '260', expect.stringContaining('@'));
   });
 
   it('does not let an announced id that is ahead of what Gmail returned skip the mail in between', async () => {
@@ -169,7 +169,7 @@ describe('GmailProcessingService.processNotification: where the cursor lands', (
 
     await service.processNotification('me@gmail.com', '900');
 
-    expect(userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '150');
+    expect(userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '150', expect.stringContaining('@'));
   });
 
   it('falls back to the announced id when Gmail gave no read position', async () => {
@@ -177,7 +177,7 @@ describe('GmailProcessingService.processNotification: where the cursor lands', (
 
     await service.processNotification('me@gmail.com', '200');
 
-    expect(userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200');
+    expect(userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200', expect.stringContaining('@'));
   });
 });
 
@@ -225,7 +225,7 @@ describe('GmailProcessingService.processNotification: overlapping notifications'
     await running;
 
     expect(readHistory).toHaveBeenCalledTimes(2); // not 3
-    expect(userService.updateGmailHistoryId).toHaveBeenLastCalledWith(1, '400'); // the follow-up carried the latest id
+    expect(userService.updateGmailHistoryId).toHaveBeenLastCalledWith(1, '400', expect.stringContaining('@')); // the follow-up carried the latest id
   });
 
   it('does not make one mailbox wait for another', async () => {
@@ -240,7 +240,7 @@ describe('GmailProcessingService.processNotification: overlapping notifications'
     await service.processNotification('b@gmail.com', '250'); // different mailbox: runs now
 
     expect(readHistory).toHaveBeenCalledTimes(2);
-    expect(userService.updateGmailHistoryId).toHaveBeenCalledWith(2, '250');
+    expect(userService.updateGmailHistoryId).toHaveBeenCalledWith(2, '250', expect.stringContaining('@'));
 
     first.release();
     await running;
@@ -255,7 +255,7 @@ describe('GmailProcessingService.processNotification: overlapping notifications'
     await expect(service.processNotification('a@gmail.com', '200')).rejects.toThrow('socket hang up');
     await service.processNotification('a@gmail.com', '300');
 
-    expect(userService.updateGmailHistoryId).toHaveBeenCalledWith(1, '300');
+    expect(userService.updateGmailHistoryId).toHaveBeenCalledWith(1, '300', expect.stringContaining('@'));
   });
 });
 
@@ -389,7 +389,7 @@ describe('GmailProcessingService: message handling policy', () => {
             result: { outcome: 'filtered', reason: `sender-${cls}`, senderClass: cls, senderClassSource: 'llm', senderClassStatus: 'unverified' },
           }),
         ]);
-        expect(b.userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200'); // settled: it does not hold the cursor
+        expect(b.userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200', expect.stringContaining('@')); // settled: it does not hold the cursor
       });
 
       it('is not looked at again by a later pass', async () => {
@@ -472,7 +472,7 @@ describe('GmailProcessingService: message handling policy', () => {
         await run(b);
 
         expect(b.classificationService.classify).toHaveBeenCalledTimes(2);
-        expect(b.userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200');
+        expect(b.userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200', expect.stringContaining('@'));
         expect(b.outcomes.closePass).toHaveBeenCalledWith(77, expect.objectContaining({ status: 'complete' }));
       });
     });
@@ -682,7 +682,7 @@ describe('GmailProcessingService: message handling policy', () => {
         expect(b.gmailApiService.fetchMessage).toHaveBeenCalledTimes(1);
         expect(b.gmailApiService.fetchMessage).toHaveBeenCalledWith(3, 'm2');
         expect(b.outcomes.closePass).toHaveBeenCalledWith(77, expect.objectContaining({ status: 'complete', skippedCount: 1 }));
-        expect(b.userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200');
+        expect(b.userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200', expect.stringContaining('@'));
       });
 
       it('asks for the stored outcomes of the whole batch in one query', async () => {
@@ -737,7 +737,7 @@ describe('GmailProcessingService: message handling policy', () => {
 
         expect(b.gmailApiService.fetchMessage).toHaveBeenCalledTimes(1);
         expect(b.outcomes.recorded[0]).toMatchObject({ attempts: 2, result: { outcome: 'no-action' } });
-        expect(b.userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200');
+        expect(b.userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200', expect.stringContaining('@'));
       });
 
       it('is stored as unverified on its third failure, with the reason kept: the cursor moves on, and the log says so', async () => {
@@ -747,7 +747,7 @@ describe('GmailProcessingService: message handling policy', () => {
 
         expect(b.outcomes.recorded[0]).toMatchObject({ attempts: 3, result: { outcome: 'unverified', reason: 'fetch-failed:500' } });
         expect(error).toHaveBeenCalledWith(expect.stringMatching(/m1.*unverified after 3 attempts/s));
-        expect(b.userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200');
+        expect(b.userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200', expect.stringContaining('@'));
       });
 
       it('is still `failed`, not unverified, on the attempts before the last', async () => {
@@ -762,7 +762,7 @@ describe('GmailProcessingService: message handling policy', () => {
         await run(b);
 
         expect(b.gmailApiService.fetchMessage).not.toHaveBeenCalled();
-        expect(b.userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200');
+        expect(b.userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200', expect.stringContaining('@'));
         expect(b.outcomes.closePass).toHaveBeenCalledWith(77, expect.objectContaining({ status: 'complete', skippedCount: 1 }));
       });
 
@@ -771,7 +771,7 @@ describe('GmailProcessingService: message handling policy', () => {
         await run(b);
 
         expect(b.gmailApiService.fetchMessage).not.toHaveBeenCalled();
-        expect(b.userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200');
+        expect(b.userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200', expect.stringContaining('@'));
         expect(b.outcomes.closePass).toHaveBeenCalledWith(77, expect.objectContaining({ status: 'complete', skippedCount: 1 }));
       });
 
@@ -782,7 +782,7 @@ describe('GmailProcessingService: message handling policy', () => {
 
         expect(b.outcomes.recorded[0].result).toEqual({ outcome: 'no-action', reason: 'message-gone' });
         expect(error).not.toHaveBeenCalled();
-        expect(b.userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200');
+        expect(b.userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200', expect.stringContaining('@'));
       });
 
       it('does not count a rate limit as an attempt: nothing is recorded for that message and the pass is closed as failed', async () => {
@@ -839,7 +839,7 @@ describe('GmailProcessingService: message handling policy', () => {
         await run(b);
 
         expect(b.outcomes.openPass).not.toHaveBeenCalled();
-        expect(b.userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200');
+        expect(b.userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '200', expect.stringContaining('@'));
       });
 
       it('closes the pass as failed and keeps the cursor when the cursor write itself fails', async () => {
@@ -1022,7 +1022,7 @@ describe('GmailProcessingService: message handling policy', () => {
 
       expect(jobSearchService.setStatus).not.toHaveBeenCalled();
       expect(suggestedActionsService.create).toHaveBeenCalledTimes(1);
-      expect(userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '500');
+      expect(userService.updateGmailHistoryId).toHaveBeenCalledWith(3, '500', expect.stringContaining('@'));
     });
 
     it('has nothing to add to a pass that is already running: it neither starts another nor leaves a follow-up', async () => {

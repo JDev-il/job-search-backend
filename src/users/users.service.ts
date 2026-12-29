@@ -1,7 +1,7 @@
 import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import * as bcrypt from 'bcrypt';
-import { IsNull, Repository } from 'typeorm';
+import { IsNull, Repository, Not } from 'typeorm';
 import { CreateUserDto } from '../auth/dto/user/create-user.dto';
 import { NewUserDto } from '../auth/dto/user/login-user.dto';
 import { UserEntity } from './entities/user.entity';
@@ -19,6 +19,13 @@ const DISCONNECTED_GMAIL = {
   gmailTokenExpiry: null,
   gmailHistoryId: null,
   gmailEmail: null,
+};
+
+const DEAD_GRANT = {
+  gmailAccessToken: null,
+  gmailRefreshToken: null,
+  gmailTokenExpiry: null,
+  gmailHistoryId: null,
 };
 
 @Injectable()
@@ -60,7 +67,8 @@ export class UserService {
   }
 
   async findByGmailEmail(gmailEmail: string): Promise<UserEntity | null> {
-    return this.userRepository.findOne({ where: { gmailEmail } });
+    // A revoked grant keeps its address for the status, but must never receive mail.
+    return this.userRepository.findOne({ where: { gmailEmail, gmailRefreshToken: Not(IsNull()) } });
   }
 
   /**
@@ -70,7 +78,7 @@ export class UserService {
    * comparison is done by the database, in the same statement as the write, so two
    * passes cannot race each other past it. An empty cursor is always replaced.
    */
-  async updateGmailHistoryId(userId: number, historyId: string): Promise<void> {
+  async updateGmailHistoryId(userId: number, historyId: string, gmailEmail: string): Promise<void> {
     if (!/^\d+$/.test(historyId)) {
       throw new Error('Gmail history ids are numeric; refusing to store a malformed cursor');
     }
@@ -86,15 +94,22 @@ export class UserService {
         "(gmail_history_id IS NULL OR (CASE WHEN gmail_history_id ~ '^[0-9]+$' THEN CAST(gmail_history_id AS NUMERIC) < CAST(:historyId AS NUMERIC) ELSE TRUE END))",
         { historyId },
       )
+      // A pass still running for a mailbox the user has since replaced must not move the new one's cursor.
+      .andWhere('gmail_email = :gmailEmail', { gmailEmail })
       .execute();
   }
 
   async saveGmailWatchData(userId: number, historyId: string, gmailEmail: string): Promise<void> {
-    await this.userRepository.update(userId, { gmailEmail });
-    // The watch is re-registered on every Google sign-in and every cron run.
-    // Overwriting the cursor each time would skip any mail not processed yet,
-    // so it is only seeded while empty (first connect, or after a disconnect).
-    await this.userRepository.update({ userId, gmailHistoryId: IsNull() }, { gmailHistoryId: historyId });
+    // The address is written with the tokens; a late renewal must not overwrite a newer one.
+    await this.seedGmailHistoryId(userId, historyId, gmailEmail);
+  }
+
+  /** Only while no cursor is stored, so re-registering can't skip unprocessed mail. */
+  private async seedGmailHistoryId(userId: number, historyId: string, gmailEmail: string): Promise<void> {
+    await this.userRepository.update(
+      { userId, gmailEmail, gmailHistoryId: IsNull() },
+      { gmailHistoryId: historyId },
+    );
   }
 
   async findUsersWithGmail(): Promise<UserEntity[]> {
@@ -116,13 +131,22 @@ export class UserService {
     await this.userRepository.update(userId, { gmailAccessToken: accessToken, gmailTokenExpiry: expiry });
   }
 
-  async saveGmailTokens(userId: number, accessToken: string, refreshToken: string, expiry: Date, gmailEmail: string,): Promise<void> {
+  /**
+   * Stores a new connection. `historyId` is where the mailbox is right now, so
+   * the catch-up run can cover it even if registering the watch fails.
+   */
+  async saveGmailTokens(userId: number, accessToken: string, refreshToken: string, expiry: Date, gmailEmail: string, historyId: string): Promise<void> {
+    const previous = (await this.getGmailTokens(userId))?.gmailEmail;
+    const replaced = !!previous && previous.toLowerCase() !== gmailEmail.toLowerCase();
     await this.userRepository.update(userId, {
       gmailAccessToken: accessToken,
       gmailRefreshToken: refreshToken,
       gmailTokenExpiry: expiry,
       gmailEmail,
+      // A cursor belongs to one mailbox, so it changes in the same write as the mailbox.
+      ...(replaced ? { gmailHistoryId: historyId } : {}),
     });
+    await this.seedGmailHistoryId(userId, historyId, gmailEmail);
   }
 
   async clearGmailTokens(userId: number): Promise<void> {
@@ -130,15 +154,16 @@ export class UserService {
   }
 
   /**
-   * Drops the Gmail connection only while the stored refresh token is still
+   * Drops the Gmail tokens only while the stored refresh token is still
    * the one that just failed. If the user reconnected while the failing
    * refresh was in flight, the row holds a newer token and is left alone.
-   * Only the gmail_* columns are touched, never the user's own login data.
+   * Only the gmail_* columns are touched, never the user's own login data. The
+   * address stays, so the status reads "expired" rather than "never connected".
    */
   async clearGmailTokensIfRefreshToken(userId: number, refreshToken: string): Promise<boolean> {
     const result = await this.userRepository.update(
       { userId, gmailRefreshToken: refreshToken },
-      DISCONNECTED_GMAIL,
+      DEAD_GRANT,
     );
     return (result.affected ?? 0) > 0;
   }

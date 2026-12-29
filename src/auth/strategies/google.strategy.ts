@@ -10,9 +10,8 @@ export class GoogleStrategy extends PassportStrategy(Strategy, 'google') {
       clientID: configService.get<string>('GOOGLE_CLIENT_ID'),
       clientSecret: configService.get<string>('GOOGLE_CLIENT_SECRET'),
       callbackURL: configService.get<string>('GOOGLE_REDIRECT_URI'),
-      scope: ['email', 'profile', 'https://www.googleapis.com/auth/gmail.readonly'],
-      accessType: 'offline',
-      prompt: 'consent',
+      // Identity only. Gmail access is granted separately (GET /auth/gmail/url).
+      scope: ['email', 'profile'],
     });
   }
 
@@ -22,8 +21,6 @@ export class GoogleStrategy extends PassportStrategy(Strategy, 'google') {
       email: profile.emails[0].value,
       firstName: profile.name?.givenName ?? '',
       lastName: profile.name?.familyName ?? '',
-      accessToken,
-      refreshToken,
     };
     done(null, user);
   }

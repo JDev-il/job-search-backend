@@ -1,17 +1,21 @@
-import { Body, Controller, Delete, Get, Header, HttpCode, HttpException, HttpStatus, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, HttpCode, HttpException, HttpStatus, InternalServerErrorException, Logger, Post, Query, Redirect, Req, UseGuards } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { Request } from 'express';
 import { JwtAuthGuard } from '../../auth/guards/jwt.guard';
 import { GmailCallbackDto } from '../dto/gmail-callback.dto';
+import { GmailConnectResult, GmailStatusResponse } from '../interfaces/gmail.interface';
 import { GmailAuthService } from '../services/gmail-auth.service';
 import { GmailProcessingService } from '../services/gmail-processing.service';
 import { GmailWatchService } from '../services/gmail-watch.service';
 
 @Controller('auth/gmail')
 export class GmailAuthController {
+  private logger = new Logger(GmailAuthController.name);
   constructor(
     private readonly gmailAuthService: GmailAuthService,
     private readonly gmailWatchService: GmailWatchService,
     private readonly processingService: GmailProcessingService,
+    private readonly configService: ConfigService,
   ) { }
 
   /**
@@ -21,8 +25,8 @@ export class GmailAuthController {
   @UseGuards(JwtAuthGuard)
   @Get('url')
   getAuthUrl(@Req() req: Request): { url: string } {
-    const userId = (req.user as { userId: number }).userId;
-    return { url: this.gmailAuthService.getAuthUrl(userId) };
+    const { userId, email } = req.user as { userId: number; email: string };
+    return { url: this.gmailAuthService.getAuthUrl(userId, email) };
   }
 
   @UseGuards(JwtAuthGuard)
@@ -32,29 +36,44 @@ export class GmailAuthController {
   }
 
   /**
-   * Step 2: Google redirects here with a one-time `code` and the `state`
-   * we set in step 1. Exchange the code for tokens and return an HTML page
-   * that notifies the parent window and closes itself.
+   * Step 2: Google redirects the same tab here. Always sends the browser back
+   * to the app with the outcome in ?gmail=.
    */
   @Get('callback')
-  @Header('Content-Type', 'text/html')
-  async handleCallback(
-    @Query() dto: GmailCallbackDto,
-  ): Promise<string> {
-    const userId = this.gmailAuthService.verifyStateToken(dto.state);
-    const { gmailEmail } = await this.gmailAuthService.exchangeCodeForTokens(dto.code, userId);
-    await this.gmailWatchService.registerWatch(userId, gmailEmail);
-    return `<html><body><script>
-      window.opener.postMessage({ type: 'gmail-connected', email: '${gmailEmail}' }, '*');
-      window.close();
-    </script></body></html>`;
+  @Redirect()
+  async handleCallback(@Query() dto: GmailCallbackDto): Promise<{ url: string }> {
+    const result = await this.connectMailbox(dto);
+    return { url: `${this.configService.get<string>('FRONTEND_URL')}/activity?gmail=${result}` };
+  }
+
+  private async connectMailbox({ code, state, error }: GmailCallbackDto): Promise<GmailConnectResult> {
+    if (error === 'access_denied') return 'declined';
+    try {
+      const userId = this.gmailAuthService.verifyStateToken(state);
+      if (!code) return 'failed';
+      const gmailEmail = await this.gmailAuthService.exchangeCodeForTokens(code, userId);
+      if (!gmailEmail) return 'mismatch';
+      // Connected even if the watch fails (it logs why): catch-up covers the mailbox
+      // every 15 minutes and the daily renewal retries the watch.
+      await this.gmailWatchService.registerWatch(userId, gmailEmail);
+      return 'connected';
+    } catch (err) {
+      this.logger.error(`Gmail connect failed: ${(err as Error).message}`);
+      return 'failed';
+    }
   }
 
   @UseGuards(JwtAuthGuard)
   @Get('status')
-  async getStatus(@Req() req: Request): Promise<{ gmailEmail: string | null }> {
-    const userId = (req.user as { userId: number }).userId;
-    return this.gmailAuthService.getGmailStatus(userId);
+  async getStatus(@Req() req: Request): Promise<GmailStatusResponse> {
+    const { userId, email } = req.user as { userId: number; email: string };
+    try {
+      return await this.gmailAuthService.getGmailStatus(userId, email);
+    }
+    catch (err) {
+      this.logger.error(`Gmail status check failed for user ${userId}: ${(err as Error).message}`);
+      throw new InternalServerErrorException('Could not read Gmail status');
+    }
   }
 
   /**
