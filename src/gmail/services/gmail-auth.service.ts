@@ -93,12 +93,7 @@ export class GmailAuthService {
       return null;
     }
 
-    // A history cursor belongs to one mailbox; never carry it over to another.
-    const previous = (await this.userService.getGmailTokens(userId))?.gmailEmail;
-    if (previous && !isSameMailbox(previous, gmailEmail)) {
-      await this.userService.resetGmailHistoryId(userId);
-    }
-    await this.userService.saveGmailTokens(userId, access_token, refresh_token, expiry, gmailEmail);
+    await this.userService.saveGmailTokens(userId, access_token, refresh_token, expiry, gmailEmail, profile.data.historyId);
 
     this.logger.log(`Gmail tokens saved for user ${userId}, email=${gmailEmail}`);
     return gmailEmail;

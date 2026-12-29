@@ -49,10 +49,12 @@ describe('UserService.saveGmailWatchData', () => {
     service = new UserService(repo as any);
   });
 
-  it('always records the Gmail address', async () => {
-    await service.saveGmailWatchData(3, '555', 'me@gmail.com');
+  it('never writes the address, so a late renewal cannot overwrite a newer connection', async () => {
+    await service.saveGmailWatchData(3, '555', 'old@gmail.com');
 
-    expect(repo.update).toHaveBeenCalledWith(3, { gmailEmail: 'me@gmail.com' });
+    expect(repo.update).toHaveBeenCalledTimes(1);
+    expect(repo.update.mock.calls[0][0]).toMatchObject({ userId: 3, gmailEmail: 'old@gmail.com' });
+    expect(repo.update.mock.calls[0][1]).toEqual({ gmailHistoryId: '555' });
   });
 
   it('seeds the history cursor only while none is stored, so re-registering the watch cannot skip unprocessed mail', async () => {
@@ -92,7 +94,7 @@ describe('UserService.updateGmailHistoryId', () => {
   });
 
   it('writes the cursor only where the stored one is empty or lower, decided in the same statement as the write', async () => {
-    await service.updateGmailHistoryId(3, '300');
+    await service.updateGmailHistoryId(3, '300', 'me@gmail.com');
 
     expect(calls.set[0][0]).toEqual({ gmailHistoryId: '300' });
     expect(calls.where[0]).toEqual(['user_id = :userId', { userId: 3 }]);
@@ -103,22 +105,58 @@ describe('UserService.updateGmailHistoryId', () => {
   });
 
   it('compares the ids as numbers, not as text (a text comparison puts "99" after "100")', async () => {
-    await service.updateGmailHistoryId(3, '99');
+    await service.updateGmailHistoryId(3, '99', 'me@gmail.com');
 
     expect((calls.andWhere[0][0] as string)).toContain('AS NUMERIC');
   });
 
   it('replaces a stored cursor that is not a number instead of comparing it (the cast would throw and wedge the cursor)', async () => {
-    await service.updateGmailHistoryId(3, '300');
+    await service.updateGmailHistoryId(3, '300', 'me@gmail.com');
 
     const condition = calls.andWhere[0][0] as string;
     expect(condition).toContain("gmail_history_id ~ '^[0-9]+$'");
     expect(condition).toContain('ELSE TRUE');
   });
 
+  it('moves the cursor only while the row still holds the mailbox it was read from', async () => {
+    await service.updateGmailHistoryId(3, '300', 'me@gmail.com');
+
+    expect(calls.andWhere[1]).toEqual(['gmail_email = :gmailEmail', { gmailEmail: 'me@gmail.com' }]);
+  });
+
   it.each(['', 'abc', '12 34', '-5', '1.5'])('refuses to store %p, which is not a Gmail history id', async (bad) => {
-    await expect(service.updateGmailHistoryId(3, bad)).rejects.toThrow(/numeric/);
+    await expect(service.updateGmailHistoryId(3, bad, 'me@gmail.com')).rejects.toThrow(/numeric/);
 
     expect(repo.createQueryBuilder).not.toHaveBeenCalled();
+  });
+});
+
+describe('UserService mailbox safety', () => {
+  const repo = () => ({ update: jest.fn().mockResolvedValue({ affected: 1 }), findOne: jest.fn() });
+
+  it('routes mail only to a row that still holds a grant', async () => {
+    const r = repo();
+    await new UserService(r as any).findByGmailEmail('me@gmail.com');
+
+    const { where } = r.findOne.mock.calls[0][0];
+    expect(where.gmailEmail).toBe('me@gmail.com');
+    expect(where.gmailRefreshToken._type).toBe('not');
+  });
+
+  it('replaces mailbox, tokens and cursor in one write', async () => {
+    const r = repo();
+    r.findOne.mockResolvedValue({ gmailEmail: 'old@gmail.com' });
+    await new UserService(r as any).saveGmailTokens(3, 'a', 'r', new Date(), 'new@gmail.com', '700');
+
+    expect(r.update.mock.calls[0][1]).toMatchObject({ gmailEmail: 'new@gmail.com', gmailRefreshToken: 'r', gmailHistoryId: '700' });
+  });
+
+  it('keeps the cursor of the same mailbox and only seeds an empty one', async () => {
+    const r = repo();
+    r.findOne.mockResolvedValue({ gmailEmail: 'ME@gmail.com' });
+    await new UserService(r as any).saveGmailTokens(3, 'a', 'r', new Date(), 'me@gmail.com', '700');
+
+    expect(r.update.mock.calls[0][1]).not.toHaveProperty('gmailHistoryId');
+    expect(r.update.mock.calls[1][0].gmailHistoryId._type).toBe('isNull');
   });
 });

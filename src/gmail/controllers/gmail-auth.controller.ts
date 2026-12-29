@@ -53,7 +53,10 @@ export class GmailAuthController {
       if (!code) return 'failed';
       const gmailEmail = await this.gmailAuthService.exchangeCodeForTokens(code, userId);
       if (!gmailEmail) return 'mismatch';
-      return (await this.gmailWatchService.registerWatch(userId, gmailEmail)) ? 'connected' : 'failed';
+      // Connected even if the watch fails (it logs why): catch-up covers the mailbox
+      // every 15 minutes and the daily renewal retries the watch.
+      await this.gmailWatchService.registerWatch(userId, gmailEmail);
+      return 'connected';
     } catch (err) {
       this.logger.error(`Gmail connect failed: ${(err as Error).message}`);
       return 'failed';

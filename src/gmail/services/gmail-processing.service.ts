@@ -128,7 +128,7 @@ export class GmailProcessingService {
 
     if (!user.gmailHistoryId) {
       this.logger.warn(`User ${user.userId} has no stored historyId — skipping`);
-      await this.userService.updateGmailHistoryId(user.userId, newHistoryId);
+      await this.userService.updateGmailHistoryId(user.userId, newHistoryId, emailAddress);
       return;
     }
 
@@ -143,14 +143,14 @@ export class GmailProcessingService {
       this.logger.warn(
         `Gmail history for user ${user.userId} has expired (cursor ${user.gmailHistoryId}) — restarting from ${newHistoryId}; mail received in between was not processed`,
       );
-      await this.userService.updateGmailHistoryId(user.userId, newHistoryId);
+      await this.userService.updateGmailHistoryId(user.userId, newHistoryId, emailAddress);
       return;
     }
     this.logger.log(`Processing ${read.messageIds.length} new message(s) for user ${user.userId}`);
 
     // Nothing to read: no pass worth recording, only the cursor to move.
     if (read.messageIds.length === 0) {
-      await this.userService.updateGmailHistoryId(user.userId, read.readToHistoryId ?? newHistoryId);
+      await this.userService.updateGmailHistoryId(user.userId, read.readToHistoryId ?? newHistoryId, emailAddress);
       return;
     }
 
@@ -176,7 +176,7 @@ export class GmailProcessingService {
       // that message. After MAX_MESSAGE_ATTEMPTS failures the message is recorded
       // `unverified` and stops holding the cursor, so one bad message cannot block the mailbox.
       const committed = batch.held ? undefined : (read.readToHistoryId ?? newHistoryId);
-      if (committed) await this.userService.updateGmailHistoryId(user.userId, committed);
+      if (committed) await this.userService.updateGmailHistoryId(user.userId, committed, emailAddress);
 
       await this.outcomes.closePass(passId, {
         status: batch.held ? 'partial' : 'complete',

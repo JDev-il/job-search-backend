@@ -69,12 +69,12 @@ describe('Gmail reconnect after invalid_grant', () => {
   const gmailWatchService = { registerWatch: jest.fn().mockResolvedValue(true) };
   const userService = {
     findOneById: jest.fn(async () => ({ email: 'me@gmail.com' })),
-    resetGmailHistoryId: jest.fn(async () => { store.gmailHistoryId = null; }),
     getGmailTokens: jest.fn(async () => ({ ...store })),
     updateGmailAccessToken: jest.fn(async (_id: number, access: string, expiry: Date) => {
       Object.assign(store, { gmailAccessToken: access, gmailTokenExpiry: expiry });
     }),
-    saveGmailTokens: jest.fn(async (_id: number, access: string, refresh: string, expiry: Date, email: string) => {
+    saveGmailTokens: jest.fn(async (_id: number, access: string, refresh: string, expiry: Date, email: string, historyId: string) => {
+      if (store.gmailEmail !== email || !store.gmailHistoryId) store.gmailHistoryId = historyId;
       Object.assign(store, { gmailAccessToken: access, gmailRefreshToken: refresh, gmailTokenExpiry: expiry, gmailEmail: email });
     }),
     clearGmailTokensIfRefreshToken: jest.fn(async (_id: number, refresh: string) => {
@@ -123,7 +123,7 @@ describe('Gmail reconnect after invalid_grant', () => {
     helper.gmailToken.mockResolvedValue({
       data: { access_token: 'fresh-access', refresh_token: 'fresh-refresh', expires_in: 3600 },
     });
-    helper.gmailProfile.mockResolvedValue({ data: { emailAddress: 'me@gmail.com' } });
+    helper.gmailProfile.mockResolvedValue({ data: { emailAddress: 'me@gmail.com', historyId: '700' } });
   });
   afterAll(() => app.close());
 
@@ -220,19 +220,19 @@ describe('Gmail reconnect after invalid_grant', () => {
     expect(store).toEqual(before);
   });
 
-  it('6. cancel reads as declined, a failed watch as failed, a bad state as failed', async () => {
+  it('6. cancel reads as declined, a failed watch still as connected, a bad state as failed', async () => {
     await expect(callbackResult({ error: 'access_denied' })).resolves.toBe('declined');
     gmailWatchService.registerWatch.mockResolvedValueOnce(false);
-    await expect(callbackResult({ code: 'c' })).resolves.toBe('failed');
+    await expect(callbackResult({ code: 'c' })).resolves.toBe('connected');
     await expect(callbackResult({ code: 'c', state: 'forged' })).resolves.toBe('failed');
   });
 
-  it('7. a stored mailbox that differs from the login is mismatched, and replacing it drops the old cursor', async () => {
+  it('7. a stored mailbox that differs from the login is mismatched, and replacing it takes the new cursor', async () => {
     store = { ...store, gmailEmail: 'other@gmail.com', gmailHistoryId: '999' };
     const res = await request(app.getHttpServer()).get('/api/auth/gmail/status').set('Authorization', session).expect(200);
     expect(res.body.status).toBe('mismatched');
     await expect(callbackResult({ code: 'c' })).resolves.toBe('connected');
-    expect(store.gmailHistoryId).toBeNull();
+    expect(store.gmailHistoryId).toBe('700');
     expect(store.gmailEmail).toBe('me@gmail.com');
   });
 

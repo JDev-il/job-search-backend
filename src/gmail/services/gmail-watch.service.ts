@@ -65,8 +65,8 @@ export class GmailWatchService {
     }
   }
 
-  /** Re-register watches for all connected users every 6 days (Gmail watch expires after 7 days) */
-  @Cron('0 0 */6 * *')
+  /** Daily, as Google recommends: a watch expires after 7 days, and a failed one gets another try. */
+  @Cron('0 0 * * *')
   async renewAllWatches(): Promise<void> {
     const users = await this.userService.findUsersWithGmail();
     this.logger.log(`Renewing Gmail watches for ${users.length} user(s)`);
