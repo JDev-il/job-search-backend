@@ -1,6 +1,6 @@
 import { of, throwError } from 'rxjs';
-import { GmailReconnectRequiredException } from '../exceptions/gmail-reconnect-required.exception';
-import { GmailWatchService } from './gmail-watch.service';
+import { GmailReconnectRequiredException } from '../../exceptions/gmail-reconnect-required.exception';
+import { GmailWatchService } from '../gmail-watch.service';
 
 describe('GmailWatchService.registerWatch', () => {
   let httpService: { post: jest.Mock };

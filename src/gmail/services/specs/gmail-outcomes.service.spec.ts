@@ -1,4 +1,4 @@
-import { GmailOutcomesService } from './gmail-outcomes.service';
+import { GmailOutcomesService } from '../gmail-outcomes.service';
 
 describe('GmailOutcomesService', () => {
   const build = () => {

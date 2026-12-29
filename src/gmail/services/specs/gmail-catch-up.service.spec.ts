@@ -1,6 +1,6 @@
 import { SCHEDULE_CRON_OPTIONS } from '@nestjs/schedule/dist/schedule.constants';
-import { GmailReconnectRequiredException } from '../exceptions/gmail-reconnect-required.exception';
-import { GmailCatchUpService } from './gmail-catch-up.service';
+import { GmailReconnectRequiredException } from '../../exceptions/gmail-reconnect-required.exception';
+import { GmailCatchUpService } from '../gmail-catch-up.service';
 
 describe('GmailCatchUpService', () => {
   const user = (over: Record<string, unknown> = {}) => ({ userId: 3, gmailEmail: 'me@gmail.com', gmailHistoryId: '200', ...over });
