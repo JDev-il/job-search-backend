@@ -1,8 +1,8 @@
-import { ApplicationStatus } from '../../applications/enums/application-status.enum';
-import { GmailHistoryExpiredException } from '../exceptions/gmail-history-expired.exception';
-import { SENDER_REGISTRY_SEED_JOB_BOARDS, SENDER_REGISTRY_SEED_PLATFORMS } from '../../migrations/1795530000000-AddSenderRegistry';
-import { GmailProcessingService } from './gmail-processing.service';
-import { SenderRegistryService } from './sender-registry.service';
+import { ApplicationStatus } from '../../../applications/enums/application-status.enum';
+import { SENDER_REGISTRY_SEED_JOB_BOARDS, SENDER_REGISTRY_SEED_PLATFORMS } from '../../../migrations/1795530000000-AddSenderRegistry';
+import { GmailHistoryExpiredException } from '../../exceptions/gmail-history-expired.exception';
+import { GmailProcessingService } from '../gmail-processing.service';
+import { SenderRegistryService } from '../sender-registry.service';
 
 type StoredState = { outcome: string; attempts: number; updatedAt: Date };
 
@@ -466,8 +466,10 @@ describe('GmailProcessingService: message handling policy', () => {
       });
 
       it('never holds the mail: the cursor moves, and a pass that only met unknown senders is complete', async () => {
-        const b = build({ ids: ['m1', 'm2'], fetchMessage: jest.fn().mockImplementation(async (_u: number, id: string) =>
-          email(id, { senderDomain: 'somebody-new.io', senderDisplayName: 'Jane Smith' })) });
+        const b = build({
+          ids: ['m1', 'm2'], fetchMessage: jest.fn().mockImplementation(async (_u: number, id: string) =>
+            email(id, { senderDomain: 'somebody-new.io', senderDisplayName: 'Jane Smith' }))
+        });
 
         await run(b);
 

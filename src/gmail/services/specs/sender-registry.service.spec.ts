@@ -1,12 +1,12 @@
 import { Logger } from '@nestjs/common';
 import { Not } from 'typeorm';
-import { SenderEntry } from '../interfaces/sender-registry.interface';
+import { SenderEntry } from '../../interfaces/sender-registry.interface';
 import {
   SENDER_REGISTRY_CACHE_TTL_MS,
   SenderRegistryService,
   domainCandidates,
   normaliseDomain,
-} from './sender-registry.service';
+} from '../sender-registry.service';
 
 const row = (domain: string, over: Record<string, unknown> = {}) => ({
   id: 1, domain, class: 'platform', source: 'seed', status: 'verified', createdAt: new Date(), updatedAt: new Date(), ...over,

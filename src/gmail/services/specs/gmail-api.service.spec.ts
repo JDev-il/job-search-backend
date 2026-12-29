@@ -1,6 +1,6 @@
 import { of, throwError } from 'rxjs';
-import { GmailHistoryExpiredException } from '../exceptions/gmail-history-expired.exception';
-import { GmailApiService } from './gmail-api.service';
+import { GmailHistoryExpiredException } from '../../exceptions/gmail-history-expired.exception';
+import { GmailApiService } from '../gmail-api.service';
 
 const added = (...ids: string[]) => ids.map((id) => ({ message: { id, threadId: `t-${id}` } }));
 

@@ -1,6 +1,6 @@
 import { HttpStatus } from '@nestjs/common';
-import { GMAIL_RECONNECT_REQUIRED, GmailReconnectRequiredException } from '../exceptions/gmail-reconnect-required.exception';
-import { GmailAuthService } from './gmail-auth.service';
+import { GMAIL_RECONNECT_REQUIRED, GmailReconnectRequiredException } from '../../exceptions/gmail-reconnect-required.exception';
+import { GmailAuthService } from '../gmail-auth.service';
 
 const googleError = (status: number, data: unknown) =>
   Object.assign(new Error(`Request failed with status code ${status}`), { response: { status, data } });
